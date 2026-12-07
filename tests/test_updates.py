@@ -65,7 +65,7 @@ def test_cached_check_returns_placeholder_then_answer(online, monkeypatch):
 
     def fetch():
         calls.append(1)
-        return ("v0.4.0", "u")
+        return ("v999.0.0", "u")  # always newer than the declared version
 
     monkeypatch.setattr(updates, "fetch_latest", fetch)
     first = updates.cached_update_check(wait=True)
