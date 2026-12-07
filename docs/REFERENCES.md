@@ -83,9 +83,15 @@ methods for variationist research. *Language Variation and Change, 33*(1),
 ## Tools / software
 
 - Berry, G. M. (2026). *phontrast: Contrast and separation metrics for
-  phonological categories* (Version 2.4.1) [Computer software]. CRAN.
+  phonological categories* (Version 2.5.0) [Computer software]. CRAN.
   https://doi.org/10.5281/zenodo.20816585
   (repository: https://github.com/berrygrant/phontrast — formerly *phonJSD*)
+- Berry, G. M. (2026c). *Estimand or estimator? Comparing vowel overlap
+  measures against a known ground truth*. Manuscript under review, Journal of
+  the Acoustical Society of America. Replication package: https://osf.io/t2wsj
+  — the study behind the speaker-ranking protocol (`rank_contrasts()`), its
+  sample-size floors and the bandwidth check; cite it alongside phontrast when
+  you report a ranking.
 - Fruehwald, J. (2024). *new-fave: Vowel formant extraction* [Computer
   software]. Zenodo. https://doi.org/10.5281/zenodo.14837885
   (repository: https://github.com/Forced-Alignment-and-Vowel-Extraction/new-fave)

@@ -530,6 +530,30 @@ Read the table like this:
 
 **Download CSV** saves the full metrics table for your write-up.
 
+**Which speakers have the merger?** The age-group numbers above describe
+groups. To look at individuals, scroll to **Rank speakers on one contrast**,
+choose **COT** and **CAUGHT**, and press **Rank speakers**. Each speaker is
+measured with √JSD and with Pillai on the same tokens and placed on a 0–1
+rank scale (most merged near 0). The chart plots one rank against the other:
+
+- Points near the diagonal: both measures agree about where that speaker
+  sits. Report them by rank, not by raw value.
+- **Flagged** points (outside the shaded band): the two measures disagree
+  about that speaker. Open their vowel plot in stage 5 — usually one vowel is
+  much more spread out than the other, which √JSD notices and Pillai does not.
+- **Hollow** points and a blank `flag`: too few tokens for the comparison to
+  be read. That is not agreement. With two formants the ranking needs 50
+  tokens of the speaker's *smaller* vowel and the flag needs 100, so in
+  interview data many speakers will fall short; say so rather than
+  over-reading them.
+- **Set aside** (crosses): the speaker's rank changes when the smoothing is
+  halved or doubled. Leave them out of any claim about order.
+
+The lines above the chart state how many speakers were ranked, how many sit at
+the ceiling (fully separated, so not ordered among themselves) and how many
+were below the floors. Copy them into your notes: they are the conditions
+your ranking holds under (Berry, 2026c; see `docs/REFERENCES.md`).
+
 ### B.10 Interpret — including the ways you might be wrong
 
 Suppose you find Older JSD ≈ 0.8 [0.7, 0.9] and Younger ≈ 0.4 [0.3, 0.5].
@@ -573,7 +597,7 @@ A defensible methods paragraph, with every choice you made in this tutorial
 > CIs, and with Pillai scores (Pillai, 1955; Nycz & Hall-Lew, 2013) reported
 > both raw and proportion-standardized for unequal token counts (Berry,
 > 2026b), against the sample-size threshold of Stanley & Sneller (2023); all
-> computed with phontrast 2.4.1 (Berry, 2026) via Vowelchemy.
+> computed with phontrast 2.5.0 (Berry, 2026) via Vowelchemy.
 
 Full citations for every *method* live in
 [`docs/REFERENCES.md`](REFERENCES.md) (with a feature → citation map), and

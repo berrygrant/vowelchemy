@@ -103,6 +103,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     mfa, nf = alignment.mfa_status(wait=True), extraction.newfave_status(wait=True)
     if pj.available:
         pj_detail = f"{pj.package} {pj.version} (R {pj.r_version}: {pj.rscript_path})"
+        if pj.outdated:
+            pj_detail += (f" — {phontrast.PHONTRAST_CURRENT_VERSION} is out (adds speaker ranking); "
+                          "update from Set up tools or install.packages('phontrast')")
     elif pj.rscript_path:
         what = ("phontrast not installed" if not pj.package_installed
                 else f"{pj.package} {pj.version} is too old")
@@ -221,6 +224,7 @@ def _cmd_separation(args: argparse.Namespace) -> int:
     sep = metrics.pairwise_separation(
         df, schema, vowels=vowels, group_by=group_by, density=args.density, bw=args.bw,
         min_tokens=args.min_tokens, bootstrap=args.bootstrap, permutations=args.permutations,
+        bw_scale=args.bw_scale,
     )
     if sep.empty:
         print("No vowel pairs met the minimum token threshold.")
@@ -231,6 +235,37 @@ def _cmd_separation(args: argparse.Namespace) -> int:
     print(sep[[c for c in cols if c in sep.columns]].to_string(index=False))
     if args.output:
         sep.to_csv(args.output, index=False)
+        print(f"\nWrote {args.output}")
+    return 0
+
+
+def _cmd_rank(args: argparse.Namespace) -> int:
+    """phontrast 2.5.0's rank_contrasts(): rank speakers on one contrast."""
+    from . import normalization as norm, ranking
+
+    df, schema = _load_and_prepare(args.vowels_csv, args.speakers)
+    if args.method != "none":
+        df = norm.normalize(df, schema, method=args.method).data
+    pair = [v.strip() for v in args.contrast.replace("~", ",").split(",") if v.strip()]
+    if len(pair) != 2:
+        print("--contrast takes exactly two vowels, e.g. LOT,THOUGHT", file=sys.stderr)
+        return 2
+    group_by = args.group_by or schema.speaker
+    try:
+        res = ranking.rank_contrasts(
+            df, schema, pair[0], pair[1], group_by, margin=args.margin, ceiling=args.ceiling,
+            bw_check=not args.no_bw_check, min_tokens=args.min_tokens, eval_seed=0,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("\n".join(res.summary()))
+    for note in res.warnings:
+        print(f"note: {note}")
+    print()
+    print(res.table.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+    if args.output:
+        res.table.to_csv(args.output, index=False)
         print(f"\nWrote {args.output}")
     return 0
 
@@ -410,8 +445,32 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--bootstrap", default=0, type=int, help="bootstrap replicates for CIs (0 = off)")
     s.add_argument("--permutations", default=0, type=int,
                    help="permutations for the Pillai permutation p-value (0 = off)")
+    s.add_argument("--bw-scale", default=1.0, type=float, dest="bw_scale",
+                   help="multiplier on the KDE bandwidth (0.5 / 2 = the sensitivity check's "
+                        "halved / doubled bandwidth; default 1)")
     s.add_argument("-o", "--output", default=None, help="write the full table (all columns) as CSV")
     s.set_defaults(func=_cmd_separation)
+
+    r = sub.add_parser(
+        "rank", help="rank speakers on one contrast by sqrt(JSD) and check it against Pillai "
+                     "(phontrast 2.5.0 rank_contrasts)")
+    r.add_argument("vowels_csv")
+    r.add_argument("--contrast", required=True,
+                   help="the two vowels, e.g. LOT,THOUGHT (ARPABET or keyword)")
+    r.add_argument("--group-by", default=None, dest="group_by",
+                   help="column naming the units to rank (default: the speaker column)")
+    r.add_argument("-m", "--method", default="lobanov", help="normalization before ranking")
+    r.add_argument("-s", "--speakers", default=None)
+    r.add_argument("--margin", default=0.25, type=float,
+                   help="rank difference from which a speaker is flagged (default 0.25)")
+    r.add_argument("--ceiling", default=0.99, type=float,
+                   help="sqrt(JSD) from which a speaker counts as fully separated (default 0.99)")
+    r.add_argument("--min-tokens", default=10, type=int, dest="min_tokens",
+                   help="minimum tokens per vowel for a speaker to be measured (default 10)")
+    r.add_argument("--no-bw-check", action="store_true",
+                   help="skip the half/double bandwidth sensitivity check")
+    r.add_argument("-o", "--output", default=None, help="write the ranking table as CSV")
+    r.set_defaults(func=_cmd_rank)
     return p
 
 

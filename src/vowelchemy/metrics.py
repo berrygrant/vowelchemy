@@ -1,4 +1,4 @@
-"""Vowel separation / overlap metrics — a Python port of phontrast 2.4.1.
+"""Vowel separation / overlap metrics — a Python port of phontrast 2.5.0.
 
 Everything here mirrors the estimators in the `phontrast
 <https://github.com/berrygrant/phontrast>`_ R package (Berry, 2026) so that
@@ -93,13 +93,22 @@ METRIC_COLUMNS = (
     "pillai", "pillai_eq", "bhatt_dist", "bhatt_affinity",
     "jsd", "js_distance", "mahalanobis_dist", "percent_overlap",
 )
+# phontrast 2.5.0's opt-in metrics (``metrics = c("tv", "bhattacharyya_kde",
+# "euclidean")``).  The kernel ones are read off the same density estimate as
+# JSD and overlap, so they cost nothing extra and are always reported here.
+EXTRA_METRIC_COLUMNS = (
+    "total_variation", "bhatt_kde_dist", "bhatt_kde_affinity", "hellinger", "euclidean_dist",
+)
+ALL_METRIC_COLUMNS = METRIC_COLUMNS + EXTRA_METRIC_COLUMNS
 # Metrics that live on a 0–1 scale (for axis ranges); the rest are distances.
 BOUNDED_METRICS = frozenset(
-    {"jsd", "js_distance", "pillai", "pillai_eq", "bhatt_affinity", "percent_overlap"}
+    {"jsd", "js_distance", "pillai", "pillai_eq", "bhatt_affinity", "percent_overlap",
+     "total_variation", "bhatt_kde_affinity", "hellinger"}
 )
 # Metrics where larger = more separated (the others measure overlap).
 SEPARATION_METRICS = frozenset(
-    {"jsd", "js_distance", "pillai", "pillai_eq", "bhatt_dist", "mahalanobis_dist"}
+    {"jsd", "js_distance", "pillai", "pillai_eq", "bhatt_dist", "mahalanobis_dist",
+     "total_variation", "bhatt_kde_dist", "hellinger", "euclidean_dist"}
 )
 METRIC_LABELS = {
     "jsd": "JSD",
@@ -110,6 +119,11 @@ METRIC_LABELS = {
     "bhatt_affinity": "Bhattacharyya affinity",
     "mahalanobis_dist": "Mahalanobis distance",
     "percent_overlap": "Overlap (proportion)",
+    "total_variation": "Total variation (1 − overlap)",
+    "bhatt_kde_dist": "Bhattacharyya distance (kernel)",
+    "bhatt_kde_affinity": "Bhattacharyya affinity (kernel)",
+    "hellinger": "Hellinger distance (kernel)",
+    "euclidean_dist": "Euclidean distance of standardized means",
 }
 
 
@@ -221,12 +235,28 @@ def _loo_logdens(log_dens: np.ndarray, n: int, kh0: float, alpha: float) -> np.n
     return out - math.log(n - alpha)
 
 
-def _mc_pair_kde(a: np.ndarray, b: np.ndarray, bw: str, bw_scale: float = 1.0) -> dict:
-    """Densities each category's KDE assigns to both samples (phontrast ``.kde_mc_pair``)."""
+def _eval_points(x: np.ndarray, eval_n: Optional[int], rng: Optional[np.random.Generator]) -> np.ndarray:
+    """All tokens, or ``eval_n`` of them drawn without replacement (phontrast ``eval_n``)."""
+    if eval_n is None or len(x) <= eval_n:
+        return x
+    rng = rng if rng is not None else np.random.default_rng()
+    return x[rng.choice(len(x), size=int(eval_n), replace=False)]
+
+
+def _mc_pair_kde(a: np.ndarray, b: np.ndarray, bw: str, bw_scale: float = 1.0,
+                 eval_n: Optional[int] = None, eval_seed: Optional[int] = None) -> dict:
+    """Densities each category's KDE assigns to both samples (phontrast ``.kde_mc_pair``).
+
+    The densities are fitted on every token; with ``eval_n`` they are evaluated
+    at a subsample of that many tokens per category (phontrast's setting from
+    five dimensions up, where evaluating everywhere buys little).
+    """
     H1, H2 = _bandwidth(a, bw, bw_scale), _bandwidth(b, bw, bw_scale)
+    rng = np.random.default_rng(eval_seed) if eval_n is not None else None
+    ae, be = _eval_points(a, eval_n, rng), _eval_points(b, eval_n, rng)
     return {
-        "logp1": kde_log_density(a, a, H1), "logq1": kde_log_density(b, a, H2),
-        "logp2": kde_log_density(a, b, H1), "logq2": kde_log_density(b, b, H2),
+        "logp1": kde_log_density(a, ae, H1), "logq1": kde_log_density(b, ae, H2),
+        "logp2": kde_log_density(a, be, H1), "logq2": kde_log_density(b, be, H2),
         "n1": len(a), "n2": len(b),
         "kh0_1": _kernel_at_origin(H1), "kh0_2": _kernel_at_origin(H2),
     }
@@ -266,10 +296,16 @@ def _mc_pair_mvnorm(a: np.ndarray, b: np.ndarray, mc_n: int, seed: Optional[int]
     }
 
 
+def _check_bw_scale(bw_scale: float) -> float:
+    if not (isinstance(bw_scale, (int, float)) and math.isfinite(bw_scale) and bw_scale > 0):
+        raise ValueError("bw_scale must be a positive number (1 = the selected bandwidth)")
+    return float(bw_scale)
+
+
 def _mc_pair(a: np.ndarray, b: np.ndarray, density: str, bw: str, mc_n: int,
              seed: Optional[int], bw_scale: float = 1.0) -> Optional[dict]:
     if density == "kde":
-        return _mc_pair_kde(a, b, bw, bw_scale)
+        return _mc_pair_kde(a, b, bw, _check_bw_scale(bw_scale))
     if density == "mvnorm":
         return _mc_pair_mvnorm(a, b, mc_n, seed)
     raise ValueError(f"unknown density {density!r}; choose from {DENSITIES}")
@@ -300,6 +336,66 @@ def _overlap_mc(mc: dict) -> float:
     if not len(o1) or not len(o2):
         return float("nan")
     return float(min(max(0.5 * o1.mean() + 0.5 * o2.mean(), 0.0), 1.0))
+
+
+def _bhatt_mc(mc: dict, loo: bool) -> float:
+    """Bhattacharyya coefficient ``∫ sqrt(p q)`` off the same density pair (phontrast ``.bhatt_mc``).
+
+    ``E_P[sqrt(q/p)]`` from the first category's samples and ``E_Q[sqrt(p/q)]``
+    from the second's, averaged, with the same partial leave-one-out
+    self-density as :func:`_jsd_mc` — so the kernel Bhattacharyya and JSD share
+    one estimator and differ only as measures.
+    """
+    logp1 = (_loo_logdens(mc["logp1"], mc["n1"], mc["kh0_1"], _loo_alpha(mc["n1"]))
+             if loo else mc["logp1"])
+    logq2 = (_loo_logdens(mc["logq2"], mc["n2"], mc["kh0_2"], _loo_alpha(mc["n2"]))
+             if loo else mc["logq2"])
+    with np.errstate(over="ignore", invalid="ignore"):
+        b1 = np.exp(0.5 * (mc["logq1"] - logp1))
+        b2 = np.exp(0.5 * (mc["logp2"] - logq2))
+    b1, b2 = b1[np.isfinite(b1)], b2[np.isfinite(b2)]
+    if not len(b1) or not len(b2):
+        return float("nan")
+    return float(min(max(0.5 * b1.mean() + 0.5 * b2.mean(), 0.0), 1.0))
+
+
+def kernel_family(mc: Optional[dict], loo: bool) -> dict:
+    """JSD, √JSD, overlap, total variation, kernel Bhattacharyya and Hellinger from one density pair.
+
+    phontrast 2.5.0 scores every distributional metric on a single estimate of
+    the two category densities, which is what makes them comparable as
+    *measures* rather than as estimators.
+    """
+    nan = float("nan")
+    if mc is None:
+        return dict.fromkeys(("jsd", "js_distance", "percent_overlap", "total_variation",
+                              "bhatt_kde_dist", "bhatt_kde_affinity", "hellinger"), nan)
+    jsd, overlap, bc = _jsd_mc(mc, loo), _overlap_mc(mc), _bhatt_mc(mc, loo)
+    return {
+        "jsd": jsd,
+        "js_distance": float(math.sqrt(jsd)) if np.isfinite(jsd) else nan,
+        "percent_overlap": overlap,
+        "total_variation": 1.0 - overlap if np.isfinite(overlap) else nan,
+        "bhatt_kde_dist": (-math.log(bc) if bc > 0 else float("inf")) if np.isfinite(bc) else nan,
+        "bhatt_kde_affinity": bc,
+        "hellinger": float(math.sqrt(max(1.0 - bc, 0.0))) if np.isfinite(bc) else nan,
+    }
+
+
+def euclidean_standardized_means(points_a, points_b) -> float:
+    """Distance between the two means after dividing each feature by its pooled SD.
+
+    phontrast's ``"euclidean"`` metric: the spread is that of the pooled
+    two-category sample (not the within-category spread), which bounds the
+    distance by ``2·sqrt(d)`` for equal category sizes.
+    """
+    a, b = _clean(points_a), _clean(points_b)
+    if len(a) < 2 or len(b) < 2:
+        return float("nan")
+    s = np.vstack([a, b]).std(axis=0, ddof=1)
+    if not np.all(np.isfinite(s)) or np.any(s <= 0):
+        return float("nan")
+    return float(np.sqrt((((b.mean(axis=0) - a.mean(axis=0)) / s) ** 2).sum()))
 
 
 # --------------------------------------------------------------------------- #
@@ -563,13 +659,20 @@ def pair_metrics(
     mc_n: int = MC_N,
     seed: Optional[int] = 0,
     eps: float = RIDGE,
+    bw_scale: float = 1.0,
 ) -> dict:
     """Every phontrast metric for one category pair, keyed by phontrast's column names.
 
     Keys: ``n_a, n_b, n_tokens, pillai, pillai_p_value, bhatt_dist,
     bhatt_affinity, jsd, js_distance, mahalanobis_dist, percent_overlap`` plus
-    the proportion-standardized fields from :func:`pillai_standardized` and
-    ``pillai_null_p95``.  Metrics a category is too small for are ``nan``.
+    the proportion-standardized fields from :func:`pillai_standardized`,
+    ``pillai_null_p95``, and phontrast 2.5.0's opt-in metrics
+    (``total_variation, bhatt_kde_dist, bhatt_kde_affinity, hellinger,
+    euclidean_dist``).  Metrics a category is too small for are ``nan``.
+
+    ``bw_scale`` multiplies the selected kernel bandwidth on the
+    standard-deviation scale (0.5 and 2 are the halved and doubled bandwidths
+    of the smoothing-sensitivity check); it is ignored for ``density="mvnorm"``.
     """
     a, b = _clean(points_a), _clean(points_b)
     if a.shape[1] != b.shape[1]:
@@ -583,17 +686,20 @@ def pair_metrics(
 
     dense_ok = min(n1, n2) >= kde_min_category_tokens(d)
     row["bhatt_dist"], row["bhatt_affinity"] = bhattacharyya(a, b, eps) if dense_ok else (float("nan"),) * 2
-    mc = _mc_pair(a, b, density, bw, mc_n, seed) if dense_ok else None
-    jsd = _jsd_mc(mc, loo=loo and density == "kde") if mc is not None else float("nan")
-    row["jsd"] = jsd
-    row["js_distance"] = float(math.sqrt(jsd)) if np.isfinite(jsd) else float("nan")
+    # One density estimate per comparison feeds the whole kernel family.
+    mc = _mc_pair(a, b, density, bw, mc_n, seed, bw_scale) if dense_ok else None
+    fam = kernel_family(mc, loo=loo and density == "kde")
+    row["jsd"], row["js_distance"] = fam["jsd"], fam["js_distance"]
     row["mahalanobis_dist"] = mahalanobis_distance(a, b, eps) if dense_ok else float("nan")
-    row["percent_overlap"] = _overlap_mc(mc) if mc is not None else float("nan")
+    row["percent_overlap"] = fam["percent_overlap"]
 
     std = (pillai_standardized(row["pillai"], n1, n2, d)
            if n1 >= 2 and n2 >= 2 and _error_sscp_full_rank(a, b) else dict(_STANDARDIZED_NA))
     row.update(std)
     row["pillai_null_p95"] = pillai_null_p95(n1, n2)
+    for key in ("total_variation", "bhatt_kde_dist", "bhatt_kde_affinity", "hellinger"):
+        row[key] = fam[key]
+    row["euclidean_dist"] = euclidean_standardized_means(a, b)
     return row
 
 
@@ -602,7 +708,7 @@ def bootstrap_pair_metrics(
     n_boot: int = 1000,
     conf_level: float = 0.95,
     seed: Optional[int] = 0,
-    metrics: Sequence[str] = METRIC_COLUMNS,
+    metrics: Sequence[str] = ALL_METRIC_COLUMNS,
     **opts,
 ) -> dict:
     """phontrast-style pooled bootstrap: ``<metric>_n_boot/_mean/_sd/_ci_lower/_ci_upper``.
@@ -691,6 +797,7 @@ def pair_separation(
     permutations: int = 0,
     seed: Optional[int] = 0,
     mc_n: int = MC_N,
+    bw_scale: float = 1.0,
 ) -> dict:
     """All metrics for one vowel pair on one (sub)frame, as a flat row dict.
 
@@ -708,14 +815,15 @@ def pair_separation(
         "group": group, "group_value": group_value,
         "vowel_a": va, "vowel_b": vb, "pair": f"{va}~{vb}",
     }
-    opts = dict(density=density, bw=bw, mc_n=mc_n)
+    opts = dict(density=density, bw=bw, mc_n=mc_n, bw_scale=bw_scale)
     if dims:
         row.update(pair_metrics(a, b, seed=seed, **opts))
         if density == "kde" and np.isfinite(row["jsd"]):
             # Bandwidth sensitivity bracket (Berry 2026a): kernel estimates should
             # be read ordinally against the same JSD at half and double bandwidth.
-            row["jsd_bw_half"] = jensen_shannon_divergence(a, b, bw=bw, bw_scale=0.5)
-            row["jsd_bw_double"] = jensen_shannon_divergence(a, b, bw=bw, bw_scale=2.0)
+            # The bracket is taken around the bandwidth actually used.
+            row["jsd_bw_half"] = jensen_shannon_divergence(a, b, bw=bw, bw_scale=0.5 * bw_scale)
+            row["jsd_bw_double"] = jensen_shannon_divergence(a, b, bw=bw, bw_scale=2.0 * bw_scale)
     else:
         row.update({"n_a": len(a), "n_b": len(b), "n_tokens": len(a) + len(b)})
     if dims and permutations > 0 and np.isfinite(row.get("pillai", float("nan"))):
@@ -725,6 +833,7 @@ def pair_separation(
                                           seed=seed, **opts))
     row["density"] = density
     row["bw"] = bw if density == "kde" else None
+    row["bw_scale"] = bw_scale if density == "kde" else None
     row["features"] = "×".join(dims)
     return row
 
@@ -743,6 +852,7 @@ def pairwise_separation(
     permutations: int = 0,
     seed: Optional[int] = 0,
     mc_n: int = MC_N,
+    bw_scale: float = 1.0,
 ) -> pd.DataFrame:
     """Separation metrics for every vowel pair, optionally within each group.
 
@@ -780,6 +890,7 @@ def pairwise_separation(
                 sub, schema, va, vb, dimensions=dims, density=density, bw=bw,
                 group=group_by, group_value=gval, bootstrap=bootstrap,
                 conf_level=conf_level, permutations=permutations, seed=seed, mc_n=mc_n,
+                bw_scale=bw_scale,
             )
             row["vowel_a_label"] = vowel_display_label(va)
             row["vowel_b_label"] = vowel_display_label(vb)

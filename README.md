@@ -148,9 +148,18 @@ Sneller's sample-size threshold for merger (`pillai_null_p95`),
 **Bhattacharyya** distance/affinity, **Mahalanobis** distance and the
 **overlap** proportion — within each level of a factor if you like, to reveal
 mergers in apparent time. Bootstrap CIs are available for every metric.
+Total variation, the kernel Bhattacharyya / Hellinger pair and the Euclidean
+distance of standardized means come with the table, and a **bandwidth
+multiplier** re-runs the kernel metrics at a narrower or wider smoothing.
+
+**Ranking speakers.** The same stage ranks speakers on one contrast with
+phontrast 2.5.0's protocol: √JSD and Pillai from the same tokens, percentile
+ranks, a flag where the two measures order a speaker differently, the
+sample-size floors below which the ranking or the flag should not be read, and
+a bandwidth check that sets aside speakers whose rank depends on the smoothing.
 
 The built-in engine is a Python port of the estimators in
-[phontrast](https://github.com/berrygrant/phontrast) 2.4.1 (Monte-Carlo
+[phontrast](https://github.com/berrygrant/phontrast) 2.5.0 (Monte-Carlo
 plug-in JSD on kernel densities with phontrast's partial leave-one-out
 correction, same column names), so the stage always works. Column names
 follow phontrast (`jsd`, `js_distance`, `pillai`, `pillai_eq`, `pillai_p_value`,
@@ -159,7 +168,10 @@ used `JSD`, `JSD_lo`/`JSD_hi`, `Pillai`, `Pillai_p` and `Bhattacharyya_overlap`,
 and the minimum tokens per pair moved from 5 to phontrast's 20. If R and phontrast
 (≥ 2.3.1) are installed, Vowelchemy can instead drive the package itself —
 `phontrast()` plus `pillai_overlap(proportion_standardized = TRUE)` for every
-vowel pair — and return its table:
+vowel pair — and return its table. The ranking protocol, the bandwidth
+multiplier and the extra metrics need phontrast 2.5.0 in R (older installs
+still run the default metrics, and **Set up tools** offers the update); in R
+the ranking uses the plug-in bandwidth where the built-in engine uses Scott's:
 
 ```r
 install.packages("phontrast")
@@ -192,6 +204,13 @@ mfa model download dictionary english_us_arpa
 `pip install montreal-forced-aligner` looks like it works and then fails at run
 time — MFA's Kaldi bindings are published on conda-forge, not PyPI.
 
+Vowelchemy follows MFA through 3.4.5: it uses the `align_legacy` /
+`validate_legacy` command names where the installed version has them (3.4.3+),
+so the same dictionary-plus-acoustic-model workflow keeps working when MFA 4.0
+hands the plain names to its new Hugging Face model format, and after each run
+it reads MFA's `alignment_analysis.csv` to point you at the utterances worth
+checking in Praat first.
+
 **new-fave** (stage 3) is an ordinary pip package needing Python 3.10+, and the
 Set up tools panel can install it for you:
 
@@ -217,6 +236,7 @@ vowelchemy align ./audio --transcripts ./texts -o ./aligned
 vowelchemy extract ./audio --aligned ./aligned -o ./vowels
 vowelchemy normalize vowels.csv -m lobanov -s speakers.csv -o out.csv
 vowelchemy separation vowels.csv --vowels BEET,BET,LOT,THOUGHT --group-by "Age Group" -s speakers.csv
+vowelchemy rank vowels.csv --contrast LOT,THOUGHT -s speakers.csv -o ranking.csv
 ```
 
 `align` and `extract` make the pipeline scriptable, so many corpora can be
@@ -347,7 +367,7 @@ button).
 Vowelchemy orchestrates and builds on these tools — please cite them too:
 
 - Berry, G. M. (2026). *phontrast: Contrast and separation metrics for
-  phonological categories* (Version 2.4.1) [Computer software]. CRAN.
+  phonological categories* (Version 2.5.0) [Computer software]. CRAN.
   https://doi.org/10.5281/zenodo.20816585 (formerly *phonJSD*)
 - Fruehwald, J. (2024). *new-fave: Vowel formant extraction* [Computer
   software]. Zenodo. https://doi.org/10.5281/zenodo.14837885

@@ -427,6 +427,78 @@ def separation_bar(
     return _apply_theme(fig, dark)
 
 
+def rank_agreement(
+    table: pd.DataFrame,
+    margin: float = 0.25,
+    dark: bool = False,
+    title: Optional[str] = None,
+) -> go.Figure:
+    """Pillai percentile rank against √JSD percentile rank, one point per speaker.
+
+    The plot of phontrast's ``plot_rank_agreement()``: the identity line is
+    perfect agreement between the two measures and the shaded band is
+    ``± margin`` around it.  Speakers outside the band with a readable flag are
+    *flagged* (the measures order them differently — look at their vowel
+    plot); crosses were *set aside* by the bandwidth check; hollow points have
+    too few tokens for the flag to be read.  Speakers at the √JSD ceiling have
+    no rank and are named in the subtitle instead.
+    """
+    mode = _mode(dark)
+    colours = palette(dark)
+    ranked = table[table["pr_jsd"].notna() & table["pr_pillai"].notna()]
+
+    def true_in(col: str) -> pd.Series:
+        if col not in ranked.columns:
+            return pd.Series(False, index=ranked.index)
+        return ranked[col].map(lambda v: isinstance(v, (bool, np.bool_)) and bool(v)).astype(bool)
+
+    flagged, aside = true_in("flag"), true_in("set_aside")
+    unread = ranked["flag"].isna() if "flag" in ranked.columns else pd.Series(False, index=ranked.index)
+    status = np.where(aside, "Set aside (bandwidth check)",
+                      np.where(flagged, "Flagged",
+                               np.where(unread, "Flag not readable", "Agree")))
+    styles = {
+        "Agree": dict(color=_MUTED, symbol="circle", size=9),
+        "Flag not readable": dict(color=_MUTED, symbol="circle-open", size=9),
+        "Flagged": dict(color=colours[1 % len(colours)], symbol="circle", size=11),
+        "Set aside (bandwidth check)": dict(color=colours[0], symbol="x", size=10),
+    }
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=[0, 1, 1, 0], y=[-margin, 1 - margin, 1 + margin, margin], fill="toself", mode="lines",
+        fillcolor=_rgba(_INK[mode], 0.06), line=dict(width=0), hoverinfo="skip",
+        name=f"± {margin:g} inspection band", showlegend=True,
+    ))
+    fig.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", hoverinfo="skip",
+                             line=dict(color=_MUTED, width=1, dash="dash"), showlegend=False))
+    for name, marker in styles.items():
+        part = ranked[status == name]
+        if part.empty:
+            continue
+        labelled = name in ("Flagged", "Set aside (bandwidth check)")
+        fig.add_trace(go.Scatter(
+            x=part["pr_pillai"], y=part["pr_jsd"], name=name,
+            mode="markers+text" if labelled else "markers",
+            text=part["group"] if labelled else None, textposition="top center",
+            marker=marker,
+            customdata=np.stack([part["group"].astype(str), part["sqrt_jsd"], part["pillai"],
+                                 part["n_min"]], axis=-1),
+            hovertemplate=("<b>%{customdata[0]}</b><br>√JSD %{customdata[1]:.3f} (rank %{y:.2f})"
+                           "<br>Pillai %{customdata[2]:.3f} (rank %{x:.2f})"
+                           "<br>smaller category: %{customdata[3]} tokens<extra></extra>"),
+        ))
+    ceiling = table.loc[table["at_ceiling"].astype(bool), "group"].astype(str).tolist()
+    heading = title or "Do √JSD and Pillai rank the speakers alike?"
+    if ceiling:
+        shown = ", ".join(ceiling[:8]) + (" …" if len(ceiling) > 8 else "")
+        heading += f"<br><sup>At the √JSD ceiling (fully separated, not ranked): {shown}</sup>"
+    fig.update_layout(title=heading, legend_title_text="")
+    fig.update_xaxes(title="Pillai percentile rank", range=[-0.02, 1.02], constrain="domain")
+    fig.update_yaxes(title="√JSD percentile rank", range=[-0.02, 1.02],
+                     scaleanchor="x", scaleratio=1)
+    return _apply_theme(fig, dark)
+
+
 def separation_matrix(
     sep_df: pd.DataFrame,
     metric: str = "jsd",

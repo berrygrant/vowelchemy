@@ -57,6 +57,11 @@ from . import toolenv
 from .runners import CommandResult, run_streaming
 
 PHONTRAST_MIN_VERSION = (2, 3, 1)  # phontrast() + proportion-standardized Pillai
+# 2.5.0 adds rank_contrasts(), the bw_scale multiplier and the opt-in metrics
+# (total variation, kernel Bhattacharyya / Hellinger, Euclidean); older
+# installs still run the default metric set.
+PHONTRAST_RANKING_VERSION = (2, 5, 0)
+PHONTRAST_CURRENT_VERSION = "2.5.0"  # the release the built-in engine is a port of
 PHONTRAST_INSTALL_HINT = (
     "R (>= 4.1) was not found. Install it from https://cloud.r-project.org — or, if it "
     "is installed, point Vowelchemy at it (Set up tools ▸ phontrast). Then install the "
@@ -350,6 +355,16 @@ class PhontrastStatus:
         return self.package == "phontrast" and _version_tuple(self.version) >= PHONTRAST_MIN_VERSION
 
     @property
+    def supports_ranking(self) -> bool:
+        """phontrast new enough for ``rank_contrasts()``, ``bw_scale`` and the opt-in metrics."""
+        return self.supported and _version_tuple(self.version) >= PHONTRAST_RANKING_VERSION
+
+    @property
+    def outdated(self) -> bool:
+        """Installed and usable, but older than the release the built-in engine ports."""
+        return self.supported and _version_tuple(self.version) < _version_tuple(PHONTRAST_CURRENT_VERSION)
+
+    @property
     def available(self) -> bool:
         return bool(self.rscript_path) and self.supported
 
@@ -441,6 +456,7 @@ class PhontrastResult:
     input_csv: Optional[Path] = None
     output_csv: Optional[Path] = None
     notes: list[str] = field(default_factory=list)
+    meta: dict = field(default_factory=dict)  # rank_contrasts(): the protocol R reported
 
     @property
     def ok(self) -> bool:
@@ -473,8 +489,21 @@ category_col <- @CATEGORY@
 group_col    <- @GROUP@
 opts <- list(
   min_tokens = @MIN_TOKENS@, bw = @BW@, density = @DENSITY@, mc_n = @MC_N@, eps = @EPS@,
-  do_boot = @DO_BOOT@, n_boot = @N_BOOT@, conf_level = @CONF_LEVEL@
+  do_boot = @DO_BOOT@, n_boot = @N_BOOT@, conf_level = @CONF_LEVEL@,
+  bw_scale = @BW_SCALE@
 )
+# phontrast 2.5.0: the bandwidth multiplier and the opt-in metrics read off the
+# same density estimate. Older installs run the default metric set.
+has_250 <- utils::packageVersion("phontrast") >= "@RANKING_VERSION@"
+extra_args <- if (has_250) list(
+  bw_scale = opts$bw_scale,
+  metrics = c("jsd", "js_distance", "pillai", "bhattacharyya", "mahalanobis", "overlap",
+              "tv", "bhattacharyya_kde", "euclidean")
+) else list()
+if (!has_250 && !isTRUE(all.equal(opts$bw_scale, 1))) {
+  stop("The bandwidth multiplier needs phontrast >= @RANKING_VERSION@ (found ",
+       utils::packageVersion("phontrast"), "); run install.packages('phontrast').")
+}
 
 d <- read.csv(in_csv, check.names = FALSE, stringsAsFactors = FALSE)
 d <- d[stats::complete.cases(d[, c(features, category_col), drop = FALSE]), , drop = FALSE]
@@ -509,12 +538,12 @@ rows <- list()
 for (pr in pairs) {
   sub <- d[d[[category_col]] %in% pr, , drop = FALSE]
   res <- tryCatch(
-    suppressWarnings(phontrast(
+    suppressWarnings(do.call(phontrast, c(list(
       data = sub, features = features, category_col = category_col, group_col = group_col,
       min_tokens = opts$min_tokens, bw = opts$bw, eps = opts$eps, output = "wide",
       do_boot = opts$do_boot, n_boot = opts$n_boot, conf_level = opts$conf_level,
       progress = FALSE, density = opts$density, mc_n = opts$mc_n
-    )),
+    ), extra_args))),
     error = function(e) {
       message("phontrast(", pr[1], "~", pr[2], "): ", conditionMessage(e))
       NULL
@@ -537,6 +566,13 @@ write.csv(out, out_csv, row.names = FALSE)
 """
 
 
+def _positive(value: float, name: str) -> float:
+    value = float(value)
+    if not (value > 0 and value < float("inf")):
+        raise ValueError(f"{name} must be a positive number, got {value!r}")
+    return value
+
+
 def build_r_script(
     features: Sequence[str],
     category_col: str,
@@ -548,6 +584,7 @@ def build_r_script(
     n_boot: int = 0,
     conf_level: float = 0.95,
     eps: float = 1e-6,
+    bw_scale: float = 1.0,
 ) -> str:
     """Generate the R driver script (reads in_csv arg, writes out_csv arg).
 
@@ -571,6 +608,8 @@ def build_r_script(
         "@DO_BOOT@": "TRUE" if n_boot > 0 else "FALSE",
         "@N_BOOT@": str(int(n_boot) if n_boot > 0 else 1000),
         "@CONF_LEVEL@": repr(float(conf_level)),
+        "@BW_SCALE@": repr(_positive(bw_scale, "bw_scale")),
+        "@RANKING_VERSION@": ".".join(map(str, PHONTRAST_RANKING_VERSION)),
     }
     script = _R_TEMPLATE
     for key, value in subs.items():
@@ -593,6 +632,7 @@ def run_phontrast(
     rscript: str = "Rscript",
     on_output: Optional[Callable[[str], None]] = None,
     timeout: Optional[float] = 1800,
+    bw_scale: float = 1.0,
 ) -> PhontrastResult:
     """Run phontrast on every vowel pair in ``df`` and return the combined table.
 
@@ -602,7 +642,10 @@ def run_phontrast(
     ``pillai_p_value``, ``bhatt_dist``, ``bhatt_affinity``,
     ``mahalanobis_dist``, ``percent_overlap`` …) plus ``vowel_a``/``vowel_b``,
     ``n_a``/``n_b``, the proportion-standardized Pillai fields and
-    ``pillai_null_p95``.  With the default ``rscript`` the R that
+    ``pillai_null_p95``.  With phontrast 2.5.0 or newer the table also carries
+    ``total_variation``, ``bhatt_kde_dist``, ``bhatt_kde_affinity``,
+    ``hellinger`` and ``euclidean_dist``, and ``bw_scale`` multiplies the
+    selected bandwidth.  With the default ``rscript`` the R that
     :func:`phontrast_status` found is used.
     """
     keep = [c for c in [*features, category_col, group_col] if c and c in df.columns]
@@ -616,7 +659,7 @@ def run_phontrast(
     subset.to_csv(in_csv, index=False)
     script_path.write_text(build_r_script(
         features, category_col, group_col, bw=bw, density=density, mc_n=mc_n,
-        min_tokens=min_tokens, n_boot=n_boot, conf_level=conf_level,
+        min_tokens=min_tokens, n_boot=n_boot, conf_level=conf_level, bw_scale=bw_scale,
     ))
 
     status = phontrast_status(rscript, wait=True)
@@ -650,3 +693,192 @@ def run_phontrast(
 
 # Name used before the phontrast 2.4.1 port (mirrors phontrast's own deprecated alias).
 compare_overlap_metrics = run_phontrast
+
+
+# --------------------------------------------------------------------------- #
+# rank_contrasts() — phontrast 2.5.0's speaker-ranking protocol, run in R
+# --------------------------------------------------------------------------- #
+_RANK_TEMPLATE = r"""#!/usr/bin/env Rscript
+# Generated by Vowelchemy: phontrast::rank_contrasts() for one contrast.
+args <- commandArgs(trailingOnly = TRUE)
+in_csv  <- args[1]
+out_csv <- args[2]
+meta_csv <- args[3]
+suppressMessages(library(phontrast))
+if (utils::packageVersion("phontrast") < "@RANKING_VERSION@") {
+  stop("rank_contrasts() needs phontrast >= @RANKING_VERSION@ (found ",
+       utils::packageVersion("phontrast"), "); run install.packages('phontrast').")
+}
+features     <- @FEATURES@
+category_col <- @CATEGORY@
+group_col    <- @GROUP@
+d <- read.csv(in_csv, check.names = FALSE, stringsAsFactors = FALSE)
+d[[category_col]] <- as.character(d[[category_col]])
+d[[group_col]] <- as.character(d[[group_col]])
+estimator <- recommended_estimator(length(features))
+bw_override <- @BW@
+if (!is.null(bw_override)) {
+  estimator$bw <- bw_override
+  if (identical(bw_override, "scott.diag") && identical(estimator$engine, "ks")) estimator$engine <- "fast_diag"
+}
+notes <- character()
+res <- withCallingHandlers(
+  rank_contrasts(
+    d, features = features, category_col = category_col, group_col = group_col,
+    margin = @MARGIN@, ceiling = @CEILING@, bw_check = @BW_CHECK@,
+    estimator = estimator, min_tokens = @MIN_TOKENS@, eval_seed = @EVAL_SEED@
+  ),
+  warning = function(w) { notes <<- c(notes, conditionMessage(w)); invokeRestart("muffleWarning") },
+  message = function(m) { notes <<- c(notes, trimws(conditionMessage(m))); invokeRestart("muffleMessage") }
+)
+p <- attr(res, "protocol")
+print(res, n = 200)
+out <- as.data.frame(res, stringsAsFactors = FALSE)
+write.csv(out, out_csv, row.names = FALSE, na = "")
+meta <- c(
+  k = p$k, n_ceiling = p$n_ceiling, n_dropped = p$n_dropped, d = p$d,
+  bw = p$estimator$bw, kde_engine = p$estimator$engine,
+  eval_n = if (is.null(p$estimator$eval_n)) "" else p$estimator$eval_n,
+  loo = p$estimator$loo, rank_floor = p$floors$rank_floor, flag_floor = p$floors$flag_floor,
+  ordering_only = p$floors$ordering_only,
+  phontrast_version = as.character(utils::packageVersion("phontrast"))
+)
+meta_df <- data.frame(key = names(meta), value = unname(as.character(meta)), stringsAsFactors = FALSE)
+if (length(notes)) meta_df <- rbind(meta_df, data.frame(key = "note", value = notes, stringsAsFactors = FALSE))
+write.csv(meta_df, meta_csv, row.names = FALSE)
+"""
+
+
+def build_rank_script(
+    features: Sequence[str],
+    category_col: str,
+    group_col: str,
+    margin: float = 0.25,
+    ceiling: float = 0.99,
+    bw_check: bool = True,
+    min_tokens: int = 10,
+    eval_seed: Optional[int] = None,
+    bw: Optional[str] = None,
+) -> str:
+    """The R driver for ``rank_contrasts()`` (args: input CSV, table CSV, protocol CSV).
+
+    ``bw=None`` keeps phontrast's ``recommended_estimator()`` for the number of
+    features; a selector from :data:`R_BANDWIDTHS` overrides its bandwidth.
+    """
+    if bw is not None and bw not in R_BANDWIDTHS:
+        raise ValueError(f"bw must be one of {R_BANDWIDTHS} or None, got {bw!r}")
+    if not group_col:
+        raise ValueError("group_col is required: rank_contrasts() ranks the levels of that column")
+    subs = {
+        "@RANKING_VERSION@": ".".join(map(str, PHONTRAST_RANKING_VERSION)),
+        "@FEATURES@": _r_string_vector(features),
+        "@CATEGORY@": _r_string(category_col),
+        "@GROUP@": _r_string(group_col),
+        "@BW@": _r_string(bw),
+        "@MARGIN@": repr(float(margin)),
+        "@CEILING@": repr(float(ceiling)),
+        "@BW_CHECK@": "TRUE" if bw_check else "FALSE",
+        "@MIN_TOKENS@": str(int(min_tokens)),
+        "@EVAL_SEED@": "NULL" if eval_seed is None else f"{int(eval_seed)}L",
+    }
+    script = _RANK_TEMPLATE
+    for key, value in subs.items():
+        script = script.replace(key, value)
+    return script
+
+
+_R_LOGICAL = {"TRUE": True, "FALSE": False}
+
+
+def _read_ranking_csv(path: Path) -> pd.DataFrame:
+    """R's table with logical columns as ``True``/``False``/``None`` (``NA``)."""
+    data = pd.read_csv(path, dtype={"group": str}, keep_default_na=True)
+    for col in ("at_ceiling", "flag", "rank_licensed", "flag_licensed", "sign_change", "set_aside"):
+        if col in data.columns:
+            data[col] = [_R_LOGICAL.get(str(v).upper()) if pd.notna(v) else None
+                         for v in data[col]]
+    for col in ("at_ceiling", "rank_licensed", "flag_licensed", "sign_change"):
+        if col in data.columns and data[col].notna().all():
+            data[col] = data[col].astype(bool)
+    return data
+
+
+def run_rank_contrasts(
+    df: pd.DataFrame,
+    features: Sequence[str],
+    group_col: str,
+    category_col: str = "vowel_canon",
+    margin: float = 0.25,
+    ceiling: float = 0.99,
+    bw_check: bool = True,
+    min_tokens: int = 10,
+    eval_seed: Optional[int] = None,
+    bw: Optional[str] = None,
+    work_dir: Optional[str | Path] = None,
+    rscript: str = "Rscript",
+    on_output: Optional[Callable[[str], None]] = None,
+    timeout: Optional[float] = 1800,
+) -> PhontrastResult:
+    """Run phontrast's ``rank_contrasts()`` on a two-vowel frame, one row per speaker.
+
+    ``df`` must already be limited to the two categories of the contrast.  The
+    result's ``data`` is phontrast's ranking table; ``meta`` holds the protocol
+    (``k``, floors, the estimator R used, its version) and R's messages and
+    warnings arrive as ``notes``.  Needs phontrast 2.5.0 or newer.
+    """
+    keep = [c for c in [*features, category_col, group_col] if c and c in df.columns]
+    subset = df[keep].dropna().copy()
+    work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="vowelchemy_ranking_"))
+    work.mkdir(parents=True, exist_ok=True)
+    in_csv, out_csv, meta_csv = (work / n for n in
+                                 ("ranking_input.csv", "ranking_output.csv", "ranking_protocol.csv"))
+    script_path = work / "run_rank_contrasts.R"
+    subset.to_csv(in_csv, index=False)
+    script_path.write_text(build_rank_script(
+        features, category_col, group_col, margin=margin, ceiling=ceiling, bw_check=bw_check,
+        min_tokens=min_tokens, eval_seed=eval_seed, bw=bw,
+    ))
+
+    status = phontrast_status(rscript, wait=True)
+    notes: list[str] = []
+    if not status.rscript_path:
+        notes.append("Rscript not found; cannot run phontrast (use the built-in engine).")
+        return PhontrastResult(
+            result=CommandResult([rscript], 127, "", "Rscript not found"),
+            script_path=script_path, input_csv=in_csv, notes=notes,
+        )
+    if not status.supports_ranking:
+        found = f"{status.package} {status.version}" if status.package_installed else "no phontrast"
+        notes.append("rank_contrasts() needs phontrast "
+                     f"{'.'.join(map(str, PHONTRAST_RANKING_VERSION))} or newer (found {found}). "
+                     "Update it from Set up tools, or use the built-in engine.")
+        return PhontrastResult(
+            result=CommandResult([status.rscript_path], 1, "", notes[0]),
+            script_path=script_path, input_csv=in_csv, notes=notes,
+        )
+
+    result = run_streaming(
+        [status.rscript_path, str(script_path), str(in_csv), str(out_csv), str(meta_csv)],
+        on_output=on_output, timeout=timeout,
+    )
+    data, meta = None, {}
+    if out_csv.exists():
+        try:
+            data = _read_ranking_csv(out_csv)
+        except (OSError, pd.errors.ParserError) as exc:
+            notes.append(f"Could not read phontrast output: {exc}")
+    else:
+        notes.append("rank_contrasts() did not produce an output file; see the log.")
+    if meta_csv.exists():
+        try:
+            for key, value in pd.read_csv(meta_csv, dtype=str, keep_default_na=False).itertuples(index=False):
+                if key == "note":
+                    notes.append(value)
+                else:
+                    meta[key] = value
+        except (OSError, pd.errors.ParserError, ValueError):
+            pass
+    return PhontrastResult(
+        result=result, data=data, script_path=script_path,
+        input_csv=in_csv, output_csv=out_csv, notes=notes, meta=meta,
+    )

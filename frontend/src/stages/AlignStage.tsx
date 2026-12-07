@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Ctx } from '../types'
+import type { AlignmentAnalysis, Ctx } from '../types'
 import { Button, Card, Field, LogBox, Notice } from '../components/ui'
 import { ProgressBar } from '../components/ProgressBar'
 import { PathInput } from '../components/PathInput'
@@ -23,7 +23,11 @@ export function AlignStage({ ctx }: { ctx: Ctx }) {
       download_models: downloadModels,
     })
 
-  const result = job?.result as { ok?: boolean; n_textgrids?: number } | null | undefined
+  const result = job?.result as
+    | { ok?: boolean; n_textgrids?: number; analysis?: AlignmentAnalysis | null }
+    | null
+    | undefined
+  const review = result?.analysis?.review ?? []
 
   return (
     <div className="stage">
@@ -78,6 +82,21 @@ export function AlignStage({ ctx }: { ctx: Ctx }) {
             (result?.ok ? (
               <Notice kind="success">
                 Alignment complete — {result.n_textgrids} TextGrids. Continue to <b>stage 3</b>.
+                {review.length > 0 && (
+                  <>
+                    {' '}
+                    MFA's quality metrics single out {review.length} utterance
+                    {review.length === 1 ? '' : 's'} worth opening in Praat first:{' '}
+                    {review
+                      .map((r) =>
+                        r.begin != null && r.end != null
+                          ? `${r.file} (${r.begin.toFixed(1)}–${r.end.toFixed(1)} s)`
+                          : `${r.file}`,
+                      )
+                      .join(', ')}
+                    . The full table is <code>alignment_analysis.csv</code> in the output folder.
+                  </>
+                )}
               </Notice>
             ) : (
               <Notice kind="error">MFA did not produce TextGrids. See the log.</Notice>

@@ -6,6 +6,9 @@ export interface ToolInfo {
   r_version?: string | null
   library?: string | null
   probing?: boolean
+  supports_ranking?: boolean // phontrast >= 2.5.0: rank_contrasts(), bw_scale, extra metrics
+  outdated?: boolean // usable, but older than the release the built-in engine ports
+  current?: string
 }
 
 // One R installation found on the machine, probed for phontrast.
@@ -31,6 +34,44 @@ export interface SeparationSettings {
   conf_level?: number
   permutations?: number
   plot_metric?: string
+  bw_scale?: number
+}
+
+export interface RankingSettings {
+  vowel_a?: string
+  vowel_b?: string
+  group_by?: string | string[] | null
+  dims?: string[] | null
+  engine?: string
+  margin?: number
+  ceiling?: number
+  bw_check?: boolean
+  min_tokens?: number
+}
+
+export interface RankingResult {
+  table: TablePayload
+  summary: string[]
+  warnings: string[]
+  settings: RankingSettings
+  figure: PlotlyFigure
+  full_csv?: string
+  phontrast: {
+    ok?: boolean
+    log?: string
+    notes?: string[]
+    meta?: Record<string, string>
+    table?: TablePayload | null
+    figure?: PlotlyFigure | null
+    error?: string
+  } | null
+}
+
+// MFA's alignment_analysis.csv, summarized after an alignment run.
+export interface AlignmentAnalysis {
+  n_utterances: number
+  metrics: Record<string, { median: number; p05: number; p95: number }>
+  review: { file?: string; speaker?: string; begin?: number; end?: number; flags: number }[]
 }
 
 export interface Status {
@@ -44,6 +85,7 @@ export interface Status {
     tracks_loaded?: boolean
     remove_outliers?: boolean
     separation?: SeparationSettings | null
+    ranking?: RankingSettings | null
   }
   browse_confined?: boolean
   native_dialog?: boolean // the server machine can show its own folder chooser

@@ -34,7 +34,7 @@ references:
     authors:
       - family-names: Berry
         given-names: Grant M.
-    version: "2.4.1"
+    version: "2.5.0"
     doi: 10.5281/zenodo.20816585
     repository-code: "https://github.com/berrygrant/phontrast"
   - type: conference-paper

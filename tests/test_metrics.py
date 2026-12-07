@@ -265,3 +265,90 @@ def test_pairwise_separation_bootstrap_and_permutation_columns():
                 "pillai_perm_p", "n_boot", "conf_level"):
         assert col in sep.columns
     assert (sep["n_boot"] == 30).all()
+
+
+# --------------------------------------------------------------------------- #
+# phontrast 2.5.0: one density estimate for the kernel family, opt-in metrics,
+# the bandwidth multiplier
+# --------------------------------------------------------------------------- #
+def _two_clouds(sep=1.2, n=150, seed=11):
+    rng = np.random.default_rng(seed)
+    return rng.normal(0, 1, (n, 2)), rng.normal(0, 1, (n + 10, 2)) + [sep, 0.3]
+
+
+def test_kernel_family_shares_one_density_estimate():
+    a, b = _two_clouds()
+    row = metrics.pair_metrics(a, b)
+    assert set(metrics.EXTRA_METRIC_COLUMNS) <= set(row)
+    # total variation is the complement of overlap; Hellinger and the kernel
+    # Bhattacharyya pair are functions of one coefficient
+    assert row["total_variation"] == pytest.approx(1 - row["percent_overlap"])
+    bc = row["bhatt_kde_affinity"]
+    assert 0 < bc < 1
+    assert row["bhatt_kde_dist"] == pytest.approx(-np.log(bc))
+    assert row["hellinger"] == pytest.approx(np.sqrt(1 - bc))
+    # the existing columns are what they were before the family was shared
+    assert row["jsd"] == pytest.approx(metrics.jensen_shannon_divergence(a, b))
+    assert row["percent_overlap"] == pytest.approx(metrics.percent_overlap(a, b))
+    # for Gaussian clouds the kernel estimate lands near the closed-form one
+    assert bc == pytest.approx(row["bhatt_affinity"], abs=0.08)
+
+
+def test_kernel_family_orders_with_separation_and_handles_identity():
+    near, far = metrics.pair_metrics(*_two_clouds(0.3)), metrics.pair_metrics(*_two_clouds(3.0))
+    for col in ("total_variation", "hellinger", "bhatt_kde_dist", "euclidean_dist"):
+        assert far[col] > near[col], col
+    assert far["bhatt_kde_affinity"] < near["bhatt_kde_affinity"]
+    a, _ = _two_clouds()
+    same = metrics.pair_metrics(a, a.copy())
+    assert same["euclidean_dist"] == pytest.approx(0.0)
+    assert same["total_variation"] == pytest.approx(0.0, abs=1e-9)
+    empty = metrics.kernel_family(None, loo=True)
+    assert all(np.isnan(v) for v in empty.values())
+
+
+def test_euclidean_distance_of_standardized_means():
+    a = np.array([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0], [2.0, 2.0]])
+    b = a + [3.0, 0.0]
+    pooled_sd = np.vstack([a, b]).std(axis=0, ddof=1)
+    assert metrics.euclidean_standardized_means(a, b) == pytest.approx(3.0 / pooled_sd[0])
+    # bounded by 2*sqrt(d) for equal category sizes, however far apart the means are
+    assert metrics.euclidean_standardized_means(a, a + [1e6, 1e6]) < 2 * np.sqrt(2)
+    # a feature with no spread has no standardized distance
+    flat = np.column_stack([np.arange(5.0), np.ones(5)])
+    assert np.isnan(metrics.euclidean_standardized_means(flat, flat + [1.0, 0.0]))
+    assert np.isnan(metrics.euclidean_standardized_means(a[:1], b))
+
+
+def test_bw_scale_reaches_every_kernel_metric_and_brackets_follow_it():
+    a, b = _two_clouds()
+    base, wide = metrics.pair_metrics(a, b), metrics.pair_metrics(a, b, bw_scale=2.0)
+    assert wide["jsd"] != base["jsd"] and wide["percent_overlap"] > base["percent_overlap"]
+    assert wide["jsd"] == pytest.approx(metrics.jensen_shannon_divergence(a, b, bw_scale=2.0))
+    # the covariance-based metrics do not use a bandwidth
+    for col in ("pillai", "bhatt_dist", "mahalanobis_dist", "euclidean_dist"):
+        assert wide[col] == base[col]
+    # ignored under the Gaussian density model
+    g1 = metrics.pair_metrics(a, b, density="mvnorm")
+    g2 = metrics.pair_metrics(a, b, density="mvnorm", bw_scale=2.0)
+    assert g1["jsd"] == g2["jsd"]
+    for bad in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            metrics.pair_metrics(a, b, bw_scale=bad)
+
+
+def test_pairwise_separation_reports_and_bootstraps_the_new_columns():
+    df, schema = _demo_frame()
+    sep = metrics.pairwise_separation(df, schema, vowels=["AA", "AO"], bootstrap=20, bw_scale=0.5)
+    row = sep.iloc[0]
+    assert row["bw_scale"] == 0.5
+    for col in metrics.EXTRA_METRIC_COLUMNS:
+        assert np.isfinite(row[col]), col
+        assert row[f"{col}_ci_lower"] <= row[f"{col}_ci_upper"]
+    # the sensitivity bracket is taken around the bandwidth actually used
+    from vowelchemy.analysis import canonical_vowel_series
+
+    canon, dims = canonical_vowel_series(df, schema), row["features"].split("×")
+    a, b = (df.loc[canon == v, dims].to_numpy(dtype=float) for v in (row["vowel_a"], row["vowel_b"]))
+    assert row["jsd_bw_half"] == pytest.approx(metrics.jensen_shannon_divergence(a, b, bw_scale=0.25))
+    assert row["jsd_bw_double"] == pytest.approx(metrics.jensen_shannon_divergence(a, b, bw_scale=1.0))

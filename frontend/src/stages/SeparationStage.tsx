@@ -6,6 +6,7 @@ import { DataTable } from '../components/DataTable'
 import { PlotlyChart } from '../components/PlotlyChart'
 import { groupableColumns, saveText, toCsv } from '../lib'
 import { useBusy } from '../hooks/useBusy'
+import { RankingCard } from './RankingCard'
 
 const DIMS: Record<string, string[] | null> = {
   'F1 × F2': null,
@@ -35,12 +36,17 @@ const PLOT_METRICS: { value: string; label: string }[] = [
   { value: 'pillai_eq', label: 'Pillai, balanced-design equivalent' },
   { value: 'bhatt_affinity', label: 'Bhattacharyya affinity' },
   { value: 'percent_overlap', label: 'Overlap (proportion)' },
+  { value: 'total_variation', label: 'Total variation (1 − overlap)' },
+  { value: 'hellinger', label: 'Hellinger distance (kernel)' },
+  { value: 'bhatt_kde_affinity', label: 'Bhattacharyya affinity (kernel)' },
+  { value: 'euclidean_dist', label: 'Euclidean distance of standardized means' },
 ]
 
 export function SeparationStage({ ctx }: { ctx: Ctx }) {
   const loaded = ctx.status?.data.loaded
   const phontrastOk = ctx.status?.tools.phontrast.available
   const phontrastHint = ctx.status?.tools.phontrast.hint
+  const ptRanking = ctx.status?.tools.phontrast.supports_ranking
   const [vowels, setVowels] = useState<VowelInfo[]>([])
   const [grouping, setGrouping] = useState<GroupingColumns | null>(null)
   const [selVowels, setSelVowels] = useState<string[]>([])
@@ -50,6 +56,7 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
   const [density, setDensity] = useState('kde')
   const [bw, setBw] = useState('scott.diag')
   const [minTokens, setMinTokens] = useState(20)
+  const [bwScale, setBwScale] = useState(1)
   const [withCI, setWithCI] = useState(false)
   const [nBoot, setNBoot] = useState(200)
   const [withP, setWithP] = useState(false)
@@ -89,6 +96,7 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
     if (s.density) setDensity(s.density)
     if (s.bw) setBw(s.bw)
     if (s.min_tokens) setMinTokens(s.min_tokens)
+    if (s.bw_scale) setBwScale(s.bw_scale)
     setWithCI((s.bootstrap ?? 0) > 0)
     if ((s.bootstrap ?? 0) > 0) setNBoot(s.bootstrap!)
     setWithP((s.permutations ?? 0) > 0)
@@ -110,6 +118,7 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
         density,
         bw,
         min_tokens: minTokens,
+        bw_scale: density === 'kde' ? bwScale : 1,
         bootstrap: withCI ? nBoot : 0,
         permutations: withP ? 500 : 0,
         plot_metric: metric,
@@ -147,7 +156,10 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
         <code>pillai_eq</code>, which removes the effect of unequal token counts) and the
         sample-size threshold below which merged vowels would land 95% of the time (
         <code>pillai_null_p95</code>). Bhattacharyya affinity, overlap and Mahalanobis distance
-        round out the table. Same estimators and column names as phontrast 2.4.1.
+        round out the table, with total variation, the kernel Bhattacharyya / Hellinger pair and
+        the Euclidean distance of standardized means. Same estimators and column names as
+        phontrast 2.5.0; every kernel metric is read off one density estimate per pair, so they
+        differ as measures, not as estimators.
       </p>
 
       <Card>
@@ -196,6 +208,22 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
               {BANDWIDTHS[engine].map((o) => (
                 <option key={o.value} value={o.value}>
                   {o.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field
+            label="Bandwidth multiplier"
+            hint="phontrast's bw_scale: 1 = as selected; 0.5 and 2 are the sensitivity check's halved and doubled bandwidths"
+          >
+            <select
+              value={bwScale}
+              onChange={(e) => setBwScale(Number(e.target.value))}
+              disabled={density !== 'kde' || (engine === 'phontrast' && !ptRanking)}
+            >
+              {[0.5, 0.75, 1, 1.5, 2].map((v) => (
+                <option key={v} value={v}>
+                  × {v}
                 </option>
               ))}
             </select>
@@ -312,6 +340,8 @@ export function SeparationStage({ ctx }: { ctx: Ctx }) {
           <PlotlyChart figure={result.figure_matrix} height={460} exportName="vowelchemy_separation_matrix" />
         </Card>
       )}
+
+      <RankingCard ctx={ctx} vowels={vowels} columns={grouping?.columns ?? []} />
     </div>
   )
 }

@@ -353,7 +353,23 @@ export function ToolsPanel({ ctx, onClose }: { ctx: Ctx; onClose: () => void }) 
             </div>
 
             {pt?.available ? (
-              <div className="muted small">✓ phontrast {pt.version} is installed in this R — nothing to do.</div>
+              pt.outdated ? (
+                <>
+                  <div className="muted small">
+                    phontrast {pt.version} is installed and works. Version {pt.current} adds the
+                    speaker-ranking protocol, the bandwidth multiplier and three more metrics to the R
+                    engine (the built-in engine already has them).
+                  </div>
+                  {ptInstall?.possible && (
+                    <button className="btn" onClick={startInstallR} disabled={busy || installR.running}>
+                      {installR.running ? <span className="spinner" /> : '⬇️ '}
+                      {` Update phontrast to ${pt.current} in R ${ptInstall.r_version ?? ''}`}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <div className="muted small">✓ phontrast {pt.version} is installed in this R — nothing to do.</div>
+              )
             ) : (
               <>
                 {ptInstall?.possible && (

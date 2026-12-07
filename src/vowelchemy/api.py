@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,7 @@ from . import (
     normalization,
     phontrast,
     projects,
+    ranking,
     sample_data,
     toolenv,
     trajectories,
@@ -133,6 +135,7 @@ class Session:
     # Last separation-stage settings (vowels, group_by, density, bw, bootstrap …):
     # what the CSV download reproduces and what the recipe records.
     separation: dict = field(default_factory=dict)
+    ranking: dict = field(default_factory=dict)  # last speaker-ranking settings, same idea
     tracks_df: Optional[pd.DataFrame] = None
     tracks_schema: Optional[ColumnSchema] = None
 
@@ -347,6 +350,22 @@ class SeparationRequest(BaseModel):
     conf_level: float = 0.95
     permutations: int = 0  # >0 → Pillai permutation p-value (built-in engine)
     plot_metric: str = "jsd"  # which column the charts show
+    bw_scale: float = 1.0  # multiplier on the kernel bandwidth (phontrast 2.5.0 `bw_scale`)
+    dark: bool = False
+
+
+class RankingRequest(BaseModel):
+    """phontrast 2.5.0's rank_contrasts(): rank speakers on one two-vowel contrast."""
+
+    vowel_a: str
+    vowel_b: str
+    group_by: Optional[GroupSpec] = None  # the unit to rank; defaults to the speaker column
+    dims: Optional[list[str]] = None
+    engine: str = "builtin"  # "builtin" | "phontrast"
+    margin: float = ranking.DEFAULT_MARGIN
+    ceiling: float = ranking.DEFAULT_CEILING
+    bw_check: bool = True
+    min_tokens: int = ranking.DEFAULT_MIN_TOKENS
     dark: bool = False
 
 
@@ -385,7 +404,9 @@ def status(x_vowelchemy_session: Optional[str] = Header(default=None)):
             "mfa": {"available": mfa.available, "version": mfa.version, "hint": mfa.install_hint},
             "newfave": {"available": nf.available, "version": nf.version, "hint": nf.install_hint},
             "phontrast": {"available": pj.available, "version": pj.version, "hint": pj.install_hint,
-                          "path": pj.rscript_path, "r_version": pj.r_version},
+                          "path": pj.rscript_path, "r_version": pj.r_version,
+                          "supports_ranking": pj.supports_ranking, "outdated": pj.outdated,
+                          "current": phontrast.PHONTRAST_CURRENT_VERSION},
         },
         "data": {
             "loaded": s.vowel_df is not None,
@@ -396,6 +417,7 @@ def status(x_vowelchemy_session: Optional[str] = Header(default=None)):
             "tracks_loaded": s.tracks_df is not None,
             "remove_outliers": s.remove_outliers,
             "separation": s.separation or None,
+            "ranking": s.ranking or None,
         },
         "browse_confined": BROWSE_ROOT is not None,
         "native_dialog": native_dialog_available(),
@@ -595,7 +617,8 @@ def align(req: AlignRequest, x_vowelchemy_session: Optional[str] = Header(defaul
             s.inventory = discover_corpus(s.inventory.audio_dir,
                                           transcript_dir=s.transcript_dir or None,
                                           aligned_dir=str(res.output_dir))
-        return {"ok": res.ok, "n_textgrids": len(res.textgrids), "aligned_dir": str(res.output_dir)}
+        return {"ok": res.ok, "n_textgrids": len(res.textgrids), "aligned_dir": str(res.output_dir),
+                "analysis": res.analysis}
 
     return {"job_id": JOBS.start("align", target).id}
 
@@ -674,7 +697,7 @@ def _tools_payload(force_scan: bool = False) -> dict:
     install: dict[str, dict] = {}
     r_cmd, r_reason = phontrast.install_plan(pj.rscript_path)
     install["phontrast"] = {
-        "possible": r_cmd is not None and not pj.available, "reason": r_reason,
+        "possible": r_cmd is not None and (not pj.available or pj.outdated), "reason": r_reason,
         "target": "r", "path": pj.rscript_path, "r_version": pj.r_version,
     }
     for tool in ("mfa", "newfave"):
@@ -699,7 +722,9 @@ def _tools_payload(force_scan: bool = False) -> dict:
             "phontrast": {"available": pj.available, "version": pj.version,
                           "path": pj.rscript_path, "hint": pj.install_hint,
                           "r_version": pj.r_version, "library": pj.library,
-                          "probing": pj.probing},
+                          "probing": pj.probing, "supports_ranking": pj.supports_ranking,
+                          "outdated": pj.outdated,
+                          "current": phontrast.PHONTRAST_CURRENT_VERSION},
         },
         "selected": str(selected) if selected else None,
         "selected_locked": bool(os.environ.get("VOWELCHEMY_TOOL_ENV")),
@@ -964,7 +989,8 @@ _SEPARATION_SHOW = [
     "group_value", "vowel_a_label", "vowel_b_label", "n_a", "n_b",
     "jsd", "jsd_ci_lower", "jsd_ci_upper", "js_distance",
     "pillai", "pillai_eq", "pillai_eq_fallback_rate", "pillai_p_value", "pillai_perm_p",
-    "pillai_null_p95", "bhatt_affinity", "percent_overlap", "mahalanobis_dist", "verdict",
+    "pillai_null_p95", "bhatt_affinity", "percent_overlap", "mahalanobis_dist",
+    "total_variation", "bhatt_kde_affinity", "hellinger", "euclidean_dist", "verdict",
 ]
 
 
@@ -982,7 +1008,8 @@ def _separation_settings(req: SeparationRequest) -> dict:
         "bootstrap": max(0, int(req.bootstrap)),
         "conf_level": min(0.999, max(0.5, float(req.conf_level))),
         "permutations": max(0, int(req.permutations)),
-        "plot_metric": req.plot_metric if req.plot_metric in metrics.METRIC_COLUMNS else "jsd",
+        "plot_metric": req.plot_metric if req.plot_metric in metrics.ALL_METRIC_COLUMNS else "jsd",
+        "bw_scale": min(10.0, max(0.1, float(req.bw_scale))) if math.isfinite(req.bw_scale) else 1.0,
     }
 
 
@@ -1001,6 +1028,7 @@ def _run_separation(df: pd.DataFrame, schema: ColumnSchema, cfg: dict) -> tuple[
         min_tokens=int(cfg.get("min_tokens", metrics.MIN_TOKENS)),
         bootstrap=int(cfg.get("bootstrap", 0)), conf_level=float(cfg.get("conf_level", 0.95)),
         permutations=int(cfg.get("permutations", 0)),
+        bw_scale=float(cfg.get("bw_scale", 1.0)),
     )
     if not sep.empty:
         sep = sep.copy()
@@ -1041,7 +1069,7 @@ def separation(req: SeparationRequest, x_vowelchemy_session: Optional[str] = Hea
                 subset, features=feats, category_col="vowel_canon", group_col=group_col,
                 bw=cfg["bw"] if cfg["bw"] in phontrast.R_BANDWIDTHS else "Hpi",
                 density=cfg["density"], min_tokens=cfg["min_tokens"], n_boot=cfg["bootstrap"],
-                conf_level=cfg["conf_level"], on_output=log.append,
+                conf_level=cfg["conf_level"], on_output=log.append, bw_scale=cfg["bw_scale"],
             )
             out["phontrast"] = {
                 "ok": res.ok, "log": "\n".join(log), "notes": res.notes,
@@ -1062,11 +1090,115 @@ def separation_csv(x_vowelchemy_session: Optional[str] = Header(default=None)):
 
 
 # --------------------------------------------------------------------------- #
+# Ranking speakers on one contrast (phontrast 2.5.0 rank_contrasts)
+# --------------------------------------------------------------------------- #
+_RANKING_SHOW = [
+    "group", "n_tokens", "n_min", "sqrt_jsd", "pillai", "shared_mass", "at_ceiling",
+    "pr_jsd", "pr_pillai", "rank_diff", "flag", "rank_basis", "bw_shift", "set_aside",
+]
+
+
+def _ranking_settings(req: RankingRequest, default_group: Optional[str]) -> dict:
+    return {
+        "vowel_a": req.vowel_a, "vowel_b": req.vowel_b,
+        "group_by": _as_columns(req.group_by) or ([default_group] if default_group else None),
+        "dims": list(req.dims) if req.dims else None,
+        "engine": req.engine if req.engine in ("builtin", "phontrast") else "builtin",
+        "margin": min(1.0, max(0.01, float(req.margin))),
+        "ceiling": min(1.0, max(0.5, float(req.ceiling))),
+        "bw_check": bool(req.bw_check),
+        "min_tokens": max(2, int(req.min_tokens)),
+    }
+
+
+def _run_ranking(df: pd.DataFrame, schema: ColumnSchema, cfg: dict) -> "ranking.RankingResult":
+    df, group_col, _ = _group_column(df, cfg.get("group_by"))
+    if not group_col:
+        raise HTTPException(status_code=400, detail="Choose the column that names the speakers to rank.")
+    try:
+        return ranking.rank_contrasts(
+            df, schema, cfg["vowel_a"], cfg["vowel_b"], group_col, dimensions=cfg.get("dims"),
+            margin=cfg["margin"], ceiling=cfg["ceiling"], bw_check=cfg["bw_check"],
+            min_tokens=cfg["min_tokens"], eval_seed=0,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _json_safe(value):
+    """Protocol dicts hold ``inf`` floors; JSON has no infinity."""
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+@app.post("/api/ranking")
+def ranking_endpoint(req: RankingRequest, x_vowelchemy_session: Optional[str] = Header(default=None)):
+    """Rank speakers on one contrast by √JSD and check the ranking against Pillai."""
+    s = session_for(x_vowelchemy_session)
+    df, schema, _ = _require_explore(s)
+    cfg = _ranking_settings(req, schema.speaker if schema.speaker in df.columns else None)
+    res = _run_ranking(df, schema, cfg)
+    s.ranking = cfg
+    table = res.table
+    show = [c for c in _RANKING_SHOW if c in table.columns]
+    out: dict = {
+        "table": df_payload(table[show], limit=1000),
+        "summary": res.summary(), "warnings": res.warnings,
+        "protocol": _json_safe(res.protocol), "settings": cfg,
+        "full_csv": table.to_csv(index=False),
+        "figure": fig_json(viz.rank_agreement(table, margin=cfg["margin"], dark=req.dark)),
+        "phontrast": None,
+    }
+    if cfg["engine"] == "phontrast":
+        pj = phontrast.phontrast_status(wait=True)
+        if not pj.available:
+            out["phontrast"] = {"error": "phontrast/R not available. " + pj.install_hint}
+        else:
+            frame, group_col, _ = _group_column(df, cfg["group_by"])
+            feats = res.protocol["features"]
+            canon = analysis.canonical_vowel_series(frame, schema)
+            pair = [res.protocol["vowel_a"], res.protocol["vowel_b"]]
+            subset = frame.loc[canon.isin(pair)].assign(vowel_canon=canon)
+            log: list[str] = []
+            r = phontrast.run_rank_contrasts(
+                subset, features=feats, group_col=group_col, margin=cfg["margin"],
+                ceiling=cfg["ceiling"], bw_check=cfg["bw_check"], min_tokens=cfg["min_tokens"],
+                eval_seed=0, on_output=log.append,
+            )
+            payload = {"ok": r.ok, "log": "\n".join(log), "notes": r.notes, "meta": r.meta,
+                       "table": None, "figure": None}
+            if r.data is not None and not r.data.empty:
+                payload["table"] = df_payload(r.data[[c for c in _RANKING_SHOW if c in r.data.columns]],
+                                              limit=1000)
+                payload["figure"] = fig_json(viz.rank_agreement(r.data, margin=cfg["margin"],
+                                                                dark=req.dark))
+            out["phontrast"] = payload
+    return out
+
+
+@app.get("/api/ranking/csv")
+def ranking_csv(x_vowelchemy_session: Optional[str] = Header(default=None)):
+    """The full ranking table (built-in engine) under the session's last ranking settings."""
+    s = session_for(x_vowelchemy_session)
+    df, schema, _ = _require_explore(s)
+    if not s.ranking:
+        raise HTTPException(status_code=400, detail="Run a ranking first.")
+    res = _run_ranking(df, schema, s.ranking)
+    return Response(content=res.table.to_csv(index=False), media_type="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=vowelchemy_ranking.csv"})
+
+
+# --------------------------------------------------------------------------- #
 # Reproducible analysis recipe (R1)
 # --------------------------------------------------------------------------- #
 def build_recipe(s: Session) -> dict:
     return {
-        "version": 2,  # 2: adds the separation-stage settings (v1 recipes still load)
+        "version": 3,  # 2: separation settings; 3: speaker-ranking settings (older recipes still load)
         "corpus": {"audio_dir": s.audio_dir, "transcript_dir": s.transcript_dir,
                    "aligned_dir": s.aligned_dir, "speakers_path": s.speakers_path},
         "normalization": {"method": s.norm_method, "params": s.norm_params},
@@ -1075,6 +1207,7 @@ def build_recipe(s: Session) -> dict:
         "filters": s.filters,
         "vowel_label_map": s.vowel_label_map,
         "separation": s.separation or None,
+        "ranking": s.ranking or None,
     }
 
 
@@ -1099,6 +1232,11 @@ def apply_recipe(s: Session, r: dict) -> None:
         s.separation = _separation_settings(SeparationRequest(**{
             k: v for k, v in sep.items() if k in SeparationRequest.model_fields and v is not None
         }))
+    rank = r.get("ranking")
+    if isinstance(rank, dict) and rank.get("vowel_a") and rank.get("vowel_b"):
+        s.ranking = _ranking_settings(RankingRequest(**{
+            k: v for k, v in rank.items() if k in RankingRequest.model_fields and v is not None
+        }), None)
 
 
 @app.get("/api/recipe")

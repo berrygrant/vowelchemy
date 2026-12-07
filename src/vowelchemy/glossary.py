@@ -82,6 +82,54 @@ GLOSSARY: list[dict] = [
     {"term": "Overlap (percent_overlap)",
      "definition": "The overlapping coefficient ∫ min(p, q): the proportion (0–1) of "
                    "probability mass the two vowel distributions share."},
+    {"term": "Total variation, kernel Bhattacharyya and Hellinger",
+     "definition": "Three more readings of the same kernel density estimate JSD and "
+                   "overlap use (phontrast 2.5.0). total_variation is 1 − overlap. "
+                   "bhatt_kde_affinity is the Bhattacharyya coefficient ∫ sqrt(p·q) "
+                   "between the two kernel densities (bhatt_kde_dist is its −log), and "
+                   "hellinger = sqrt(1 − affinity) is its metric form. Comparing "
+                   "bhatt_kde_affinity with bhatt_affinity (fitted Gaussians) shows how "
+                   "much of a result is the measure and how much the Gaussian assumption."},
+    {"term": "Euclidean distance of standardized means (euclidean_dist)",
+     "definition": "Distance between the two vowel means after dividing each formant by "
+                   "its standard deviation over both vowels' tokens together. Bounded by "
+                   "2·sqrt(number of dimensions) for equal token counts; larger = more "
+                   "separated. It looks only at the means, not at spread or shape."},
+    {"term": "Bandwidth multiplier (bw_scale)",
+     "definition": "A factor on the kernel bandwidth: 1 uses the selected bandwidth, 0.5 "
+                   "and 2 are the halved and doubled bandwidths of the smoothing-"
+                   "sensitivity check. A conclusion that changes between 0.5 and 2 "
+                   "depends on the smoothing, not on the vowels."},
+    {"term": "Ranking speakers (rank_contrasts)",
+     "definition": "phontrast 2.5.0's protocol for comparing speakers on one contrast. "
+                   "Each speaker's two vowels are measured with √JSD (sqrt_jsd), shared "
+                   "probability mass (shared_mass) and Pillai on the same tokens; the "
+                   "speakers are then placed on a 0–1 percentile-rank scale (pr_jsd, "
+                   "pr_pillai). Speakers whose √JSD reaches the ceiling (0.99) are fully "
+                   "separated and are not ranked among themselves. rank_diff is pr_jsd − "
+                   "pr_pillai; flag marks speakers whose two ranks differ by the margin "
+                   "(0.25) or more — the measures see that speaker differently, so look "
+                   "at their vowel plot."},
+    {"term": "Ranking floors (rank_licensed, flag_licensed, rank_basis)",
+     "definition": "Sample sizes from which the ranking protocol can be read, counted in "
+                   "tokens of the speaker's smaller vowel. With two formants: rank by "
+                   "√JSD from 50 tokens (below that rank_basis says to use Pillai), and "
+                   "read the flag only from 100 — a blank flag means too few tokens, not "
+                   "agreement. With three or four dimensions both floors are 200. Fewer "
+                   "than eight ranked speakers is too small a set to say much."},
+    {"term": "Bandwidth check (bw_shift, set_aside)",
+     "definition": "In the ranking protocol, √JSD is recomputed at half and at twice the "
+                   "bandwidth and the speakers re-ranked. bw_shift is how far a "
+                   "speaker's rank moves between the two; set_aside marks speakers whose "
+                   "rank moves by the margin or whose flag changes direction — their "
+                   "position depends on the smoothing and should not be interpreted."},
+    {"term": "Alignment quality (alignment_analysis.csv)",
+     "definition": "MFA writes one row of diagnostics per utterance next to the "
+                   "TextGrids: how well the audio fits the aligned phones "
+                   "(speech_log_likelihood), how unusual the phone durations are "
+                   "(phone_duration_deviation) and, from MFA 3.4, the signal-to-noise "
+                   "ratio (snr) and intensity deviation. They are relative: use them to "
+                   "pick which recordings to open in Praat first, not as pass/fail."},
     {"term": "Mahalanobis distance",
      "definition": "Distance between the two vowel means in units of the pooled "
                    "within-vowel spread. Unbounded; larger = more separated."},
@@ -148,9 +196,12 @@ REFERENCES: list[dict] = [
     {"work": "McAuliffe et al. (2017), Interspeech", "why": "The Montreal Forced Aligner."},
     {"work": "Fruehwald (2024), new-fave; Rosenfelder et al. (2022), FAVE",
      "why": "Formant extraction (and its predecessor)."},
-    {"work": "Berry (2026), phontrast 2.4.1",
+    {"work": "Berry (2026), phontrast 2.5.0",
      "why": "The R package whose estimators the built-in engine ports (and the "
             "canonical engine when R is installed)."},
+    {"work": "Berry (2026c), Estimand or estimator? (under review, JASA)",
+     "why": "The simulation study behind the speaker-ranking protocol and its "
+            "sample-size floors."},
     {"work": "Wells (1982), Accents of English", "why": "The lexical sets (FLEECE, LOT…)."},
 ]
 

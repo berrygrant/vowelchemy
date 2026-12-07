@@ -163,7 +163,7 @@ def test_tools_panel_can_point_at_an_r(client, tmp_path, monkeypatch):
     toolenv.invalidate_caches()
     exe = tmp_path / "R" / "bin" / "Rscript"
     exe.parent.mkdir(parents=True)
-    exe.write_text('#!/bin/sh\necho "R 4.4.1"\necho "LIB /x/lib"\necho "PKG phontrast 2.4.1"\n')
+    exe.write_text('#!/bin/sh\necho "R 4.4.1"\necho "LIB /x/lib"\necho "PKG phontrast 2.5.0"\n')
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
 
     assert client.post("/api/tools/rscript", json={"path": str(tmp_path / "nowhere")}).status_code == 400
@@ -199,7 +199,7 @@ def test_separation_csv_download(client):
     assert "jsd_ci_lower" in head and "pillai_eq_fallback_rate" in head
     assert res.content.count(b"Age Group") >= 3  # one row per age group
     recipe = client.get("/api/recipe", headers=h).json()
-    assert recipe["version"] == 2
+    assert recipe["version"] == 3
     assert recipe["separation"]["bootstrap"] == 20 and recipe["separation"]["density"] == "mvnorm"
     status = client.get("/api/status", headers=h).json()
     assert status["data"]["separation"]["group_by"] == ["Age Group"]
@@ -349,3 +349,87 @@ def test_glossary_includes_references(client):
     body = client.get("/api/glossary").json()
     assert len(body["terms"]) > 5
     assert any("Lobanov" in r["work"] for r in body["references"])
+
+
+# --------------------------------------------------------------------------- #
+# phontrast 2.5.0 / MFA 3.4 additions
+# --------------------------------------------------------------------------- #
+def test_separation_carries_the_bandwidth_multiplier_and_new_metrics(client):
+    h = H("cov-sep250")
+    client.post("/api/demo", headers=h)
+    res = client.post("/api/separation", json={"vowels": ["AA", "AO"], "bw_scale": 2,
+                                               "plot_metric": "hellinger"}, headers=h).json()
+    assert res["settings"]["bw_scale"] == 2.0 and res["plot_metric"] == "hellinger"
+    assert {"total_variation", "hellinger", "euclidean_dist"} <= set(res["builtin"]["columns"])
+    head = res["full_csv"].splitlines()[0].split(",")
+    assert {"bw_scale", "bhatt_kde_dist", "bhatt_kde_affinity"} <= set(head)
+    base = client.post("/api/separation", json={"vowels": ["AA", "AO"]}, headers=h).json()
+    assert base["settings"]["bw_scale"] == 1.0
+    assert base["builtin"]["records"][0]["jsd"] != res["builtin"]["records"][0]["jsd"]
+    # out-of-range multipliers are clamped, unknown chart metrics fall back
+    odd = client.post("/api/separation", json={"vowels": ["AA", "AO"], "bw_scale": 500,
+                                               "plot_metric": "nope"}, headers=h).json()
+    assert odd["settings"]["bw_scale"] == 10.0 and odd["plot_metric"] == "jsd"
+
+
+def test_ranking_endpoint_csv_and_recipe(client):
+    h = H("cov-rank")
+    assert client.get("/api/ranking/csv", headers=h).status_code == 400  # no data yet
+    client.post("/api/demo", headers=h)
+    assert client.get("/api/ranking/csv", headers=h).status_code == 400  # no ranking run yet
+    res = client.post("/api/ranking", json={"vowel_a": "AA", "vowel_b": "AO"}, headers=h)
+    assert res.status_code == 200, res.text
+    body = res.json()
+    cols = body["table"]["columns"]
+    assert cols[:6] == ["group", "n_tokens", "n_min", "sqrt_jsd", "pillai", "shared_mass"]
+    assert {"pr_jsd", "pr_pillai", "rank_diff", "flag", "rank_basis", "set_aside"} <= set(cols)
+    assert body["table"]["n_total"] >= 2 and body["figure"]["data"]
+    assert body["summary"] and body["phontrast"] is None
+    # the speaker column is the default unit; infinite floors survive JSON as null
+    assert body["settings"]["group_by"] and body["protocol"]["group_col"]
+    assert body["protocol"]["floors"]["rank_floor"] == 50
+    assert "sqrt_jsd_half" in body["full_csv"].splitlines()[0]
+
+    csv = client.get("/api/ranking/csv", headers=h)
+    assert csv.status_code == 200 and csv.content.decode().startswith("group,n_tokens,n_min,sqrt_jsd")
+    assert client.get("/api/status", headers=h).json()["data"]["ranking"]["vowel_a"] == "AA"
+
+    recipe = client.get("/api/recipe", headers=h).json()
+    assert recipe["version"] == 3 and recipe["ranking"]["vowel_b"] == "AO"
+    h2 = H("cov-rank-2")
+    client.post("/api/demo", headers=h2)
+    client.post("/api/recipe", json={"recipe": recipe}, headers=h2)
+    assert client.get("/api/status", headers=h2).json()["data"]["ranking"]["margin"] == 0.25
+
+    same = client.post("/api/ranking", json={"vowel_a": "AA", "vowel_b": "AA"}, headers=h)
+    assert same.status_code == 400 and "two different vowels" in same.json()["detail"]
+    few = client.post("/api/ranking", json={"vowel_a": "AA", "vowel_b": "AO",
+                                            "min_tokens": 100000}, headers=h)
+    assert few.status_code == 400 and "at least two measured groups" in few.json()["detail"]
+
+
+def test_ranking_with_r_engine_unavailable_reports_it(client, monkeypatch):
+    from vowelchemy import phontrast as pj
+
+    monkeypatch.setattr(pj, "phontrast_status", lambda *a, **k: pj.PhontrastStatus(rscript_path=None))
+    h = H("cov-rank-r")
+    client.post("/api/demo", headers=h)
+    body = client.post("/api/ranking", json={"vowel_a": "AA", "vowel_b": "AO",
+                                             "engine": "phontrast"}, headers=h).json()
+    assert body["table"]["n_total"] >= 2  # the built-in ranking is still returned
+    assert "not available" in body["phontrast"]["error"]
+
+
+def test_tools_payload_offers_the_phontrast_update(client, monkeypatch):
+    from vowelchemy import phontrast as pj
+
+    old = pj.PhontrastStatus(rscript_path="/usr/bin/Rscript", package="phontrast",
+                             version="2.4.1", r_version="4.4.1")
+    monkeypatch.setattr(pj, "phontrast_status", lambda *a, **k: old)
+    tools = client.get("/api/tools/environments").json()
+    info = tools["tools"]["phontrast"]
+    assert info["available"] and info["outdated"] and not info["supports_ranking"]
+    assert info["current"] == pj.PHONTRAST_CURRENT_VERSION
+    assert tools["install"]["phontrast"]["possible"] is True
+    status = client.get("/api/status").json()["tools"]["phontrast"]
+    assert status["outdated"] and status["supports_ranking"] is False

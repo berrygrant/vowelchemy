@@ -31,7 +31,8 @@ engine).
 - `find_vowel_data` + `suggest_corpus_layout`: shared `VOWEL_CSV_HINTS` (includes new-fave's `*_points.csv`); fuzzy root-folder layout autodetect via common-ancestor folders, speaker-CSV regex (budget: 60k files / 300 sniffed TextGrids).
 - `list_directory` + `is_within_root`: server-side folder browser with `has_wav`/`has_transcript` badges (depth-2 probe), confinable to `VOWELCHEMY_BROWSE_ROOT` (escapes clamp back; no browsing above the root).
 
-### alignment.py — MFA (McAuliffe et al. 2017)
+### alignment.py — MFA (McAuliffe et al. 2017; checked against 3.4.5)
+- `mfa_command` picks `align_legacy`/`validate_legacy` from MFA 3.4.3 (forward-compatible with 4.0's renaming); `--clean`/`--no_clean` always explicit (3.3.6 made cleaning the default); `hf_model=` runs `align_hf` for MFA 3.4's Hugging Face model format; `read_alignment_analysis` / `summarize_alignment_analysis` surface `alignment_analysis.csv` (incl. 3.4's `snr`, `intensity_deviation`) in the job log and result.
 - `mfa_status`, `download_models`, `validate_corpus` (exposed via `vowelchemy validate`), `align_corpus` (`--output_format long_textgrid`, beam/single-speaker/extra-args escape hatches), `stage_corpus`/`align_inventory` (symlink staging with copy fallback; reports symlinked vs copied).
 
 ### extraction.py — new-fave (Fruehwald 2024)
@@ -44,13 +45,18 @@ engine).
 ### analysis.py — dataset assembly
 - `read_table` (the one CSV/TSV loader, delimiter-sniffing), `join_demographics` (auto-detected speaker key, string-normalized, `_spk` collision suffix), `add_vowel_labels` (+ custom IPA/non-English `label_map`), `canonical_vowel_series` (the shared "which vowel is this row" definition), `list_vowels`, `select_vowels` (ARPABET/lexical-set/keyword), `candidate_grouping_columns`, `apply_filters`, `summarize`, `flag_outliers` (n-SD from speaker×vowel centroid).
 
-### metrics.py — built-in separation engine (port of phontrast 2.4.1)
+### metrics.py — built-in separation engine (port of phontrast 2.5.0)
+- `kernel_family`: JSD, √JSD, overlap, total variation, kernel Bhattacharyya (`bhatt_kde_dist`/`bhatt_kde_affinity`) and Hellinger read off one density estimate per pair (2.5.0); `euclidean_standardized_means`; `bw_scale` multiplies the kernel bandwidth everywhere, and `eval_n` evaluates the densities at a subsample.
 - `jensen_shannon_divergence`: base-2 JSD ∈ [0,1] with phontrast's Monte-Carlo plug-in — each vowel's KDE (`scott.diag` bandwidth, or full-covariance `scott`) evaluated at its own tokens, partial leave-one-out correction `alpha = n/(n+20)` on the self-density; `density="mvnorm"` fits one Gaussian per vowel and draws `mc_n` fresh points instead. `jensen_shannon_distance` = √JSD. Each category needs `max(2, d+1)` tokens.
 - `pillai_test` (two-group MANOVA trace + the F-approximation p-value of `summary.manova`), `pillai_standardized` (proportion-standardized Pillai: `pillai_eq`, `d2_plugin`, `d2_unbiased`, `pillai_eq_fallback`, `d2_fallback`, `bias_2p_over_H`, `fragile_minority`, `H` — Becker 1986 / Lachenbruch & Mickey 1968 / Berry 2026b), `pillai_null_p95` (Stanley & Sneller 2023 e/m), `pillai_perm_p` (permutation test); `bhattacharyya` (distance + affinity, 1e-6 ridge), `mahalanobis_distance` (pooled covariance), `percent_overlap` (∫ min(p, q) by the same Monte-Carlo plug-in).
 - `pair_metrics` / `bootstrap_pair_metrics`: one row per pair with phontrast's column names; pooled-token bootstrap recomputing every metric per replicate (√ per replicate), `<metric>_n_boot/_mean/_sd/_ci_lower/_ci_upper`.
 - `pairwise_separation`: all pairs × group levels, phontrast's `min_tokens` on the pair total (default 20) plus ≥ 2 tokens per vowel, optional bootstrap/permutations, sorted by `jsd`.
 
+### ranking.py — speaker ranking (port of phontrast 2.5.0 `rank_contrasts()`)
+- `rank_contrasts`: per speaker √JSD + shared mass from one kernel pass and Pillai on the same tokens; percentile ranks with ceiling speakers set apart; `flag` at `margin`; licensing from the smaller category (`protocol_floors`); bandwidth check at ×0.5 / ×2 (`bw_shift`, `sign_change`, `set_aside`); three-valued logical columns (`None` = not readable). `builtin_estimator` substitutes Scott's diagonal bandwidth for the plug-in one at d ≤ 4. Exposed as `/api/ranking` (+ CSV, recipe v3), `vowelchemy rank`, the stage-6 card and `visualization.rank_agreement`.
+
 ### phontrast.py — canonical R engine (Berry 2026)
+- `run_rank_contrasts` drives `rank_contrasts()` in R (phontrast ≥ 2.5.0; refuses older installs without starting R); `run_phontrast` passes `bw_scale` and the opt-in metrics when the installed phontrast has them; `PhontrastStatus.supports_ranking` / `.outdated` feed the update prompt.
 - Finds R even off the PATH: the chosen R (`VOWELCHEMY_RSCRIPT` or Set up tools), the chosen tool env / app venv / PATH, then the platform's install locations (Windows registry + Program Files, macOS `R.framework` + Homebrew + `/opt/R`, Linux `/usr/lib/R` + `/opt/R`) and every conda environment; each R is probed once (version, first library, phontrast/phonJSD version) and the first with a usable phontrast wins (≥ 2.3.1 required; an older phontrast or legacy **phonJSD** install is reported with an update hint naming the R that was checked). `install_plan()` installs phontrast from CRAN into that R's user library. Generates and runs an R driver over an exported CSV subset that calls `phontrast()` per vowel pair (bandwidth, density, `min_tokens`, bootstrap options pass through) and binds `pillai_overlap(…, proportion_standardized = TRUE)` fields plus `pillai_null_p95` onto the wide table; graceful notes when R or output is missing.
 
 ### visualization.py — server-side Plotly (all figures theme-aware light/dark)
@@ -164,8 +170,8 @@ separation CSV, friendly 400s); opt-in real-tool smoke tests.
 - `cli.py` — no subcommand/parser tests.
 - `visualization.py` — exercised only through the figure endpoints; no direct
   unit tests of ellipse math, thinning counts, or dark theming.
-- `alignment.py` — orchestration (stage/align/download/validate) runs only in
-  the opt-in smoke suite; unit tests cover staging indirectly via extraction.
+- `alignment.py` — command construction and the quality-file summary are unit
+  tested with a stubbed runner; real MFA runs only in the opt-in smoke suite.
 - `runners.run_streaming` timeout / missing-executable paths untested directly.
 - Frontend — type-checked and built in CI, but no unit tests (`useJob`
   polling/reconnect, `preferredGroup`, `toCsv`).
