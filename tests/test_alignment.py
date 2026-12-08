@@ -111,3 +111,71 @@ def test_align_attaches_and_logs_the_analysis(recorded, monkeypatch, tmp_path):
     # an unreadable or absent file is not an error
     (out / alignment.ALIGNMENT_ANALYSIS_FILE).unlink()
     assert alignment.align_corpus(tmp_path, out).analysis is None
+
+
+# --------------------------------------------------------------------------- #
+# Staging a corpus sorted by kind of file
+# --------------------------------------------------------------------------- #
+def _flat(tmp_path, stems):
+    audio, text = tmp_path / "audio", tmp_path / "transcripts"
+    audio.mkdir()
+    text.mkdir()
+    for stem in stems:
+        (audio / f"{stem}.wav").write_bytes(b"RIFF")
+        (text / f"{stem}.txt").write_text("hello")
+    return audio, text
+
+
+def test_flat_corpus_is_staged_one_folder_per_speaker(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    stems = [f"P{i:02d}" for i in range(1, 36)]
+    audio, text = _flat(tmp_path, stems)
+    staged = alignment.stage_corpus(discover_corpus(audio, transcript_dir=text), tmp_path / "stage")
+    folders = sorted(p.name for p in staged.corpus_dir.iterdir())
+    assert staged.n_staged == 35 and folders == stems  # what MFA reads as 35 speakers
+    assert (staged.corpus_dir / "P07" / "P07.wav").exists()
+    assert (staged.corpus_dir / "P07" / "P07.txt").exists()
+
+
+def test_realigning_after_fixing_speakers_leaves_no_trace_of_the_pooled_run(
+        recorded, monkeypatch, tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    monkeypatch.setattr(alignment, "_installed_version", lambda exe: "3.4.5")
+    audio, text = _flat(tmp_path, ["P01", "P02", "P03"])
+    out = tmp_path / "aligned"
+
+    def fake_mfa(args, on_output=None, timeout=None):
+        # MFA mirrors the staged speaker folders into the output folder.
+        corpus, dest = args[2], args[5]
+        for wav in sorted(__import__("pathlib").Path(corpus).rglob("*.wav")):
+            target = __import__("pathlib").Path(dest) / wav.parent.name / f"{wav.stem}.TextGrid"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("tg")
+        return CommandResult(list(args), 0, "", "")
+
+    monkeypatch.setattr(alignment, "run_streaming", fake_mfa)
+
+    # First run the old way: everyone pooled as "unknown".
+    log = []
+    pooled = discover_corpus(audio, transcript_dir=text, speaker_from="folder")
+    first = alignment.align_inventory(pooled, out, on_output=log.append)
+    assert sorted(p.parent.name for p in first.textgrids) == ["unknown"] * 3
+    assert any("ONE speaker" in line for line in log)
+    assert sorted(p.name for p in (out / alignment.STAGING_DIR_NAME).iterdir()) == ["unknown"]
+
+    # Then with speakers from the file names.
+    log.clear()
+    res = alignment.align_inventory(discover_corpus(audio, transcript_dir=text), out, on_output=log.append)
+    assert any(line.startswith("Speakers: 3") for line in log)
+    assert not any("ONE speaker" in line for line in log)
+    # the staging folder was rebuilt, so MFA was not handed the "unknown" copies again
+    assert sorted(p.name for p in (out / alignment.STAGING_DIR_NAME).iterdir()) == ["P01", "P02", "P03"]
+    # and the superseded TextGrids are gone: one per recording, under its speaker
+    assert sorted(str(p.relative_to(out)) for p in res.textgrids) == [
+        "P01/P01.TextGrid", "P02/P02.TextGrid", "P03/P03.TextGrid"]
+    assert not (out / "unknown").exists()
+    assert any("Removed 3 TextGrid(s)" in line for line in log)
+    # the original recordings are untouched
+    assert sorted(p.name for p in audio.iterdir()) == ["P01.wav", "P02.wav", "P03.wav"]

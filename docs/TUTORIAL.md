@@ -310,6 +310,14 @@ alignments; you can adjust each with the folder picker. Then **Scan corpus**
 to see the pairing table: every recording, whether it has a transcript, and
 whether it's already aligned.
 
+Check the **Speakers** count before going on. The corpus is sorted by kind of
+file (audio in one folder, transcripts in another), not by speaker, so
+Vowelchemy takes each speaker from the recording's file name. The number
+should match the number of people you expect; the names are listed under the
+counts. If it says 1, or far too many, change **Speakers are identified by**
+and scan again — the aligner adapts to each speaker, and getting this wrong
+quietly makes every boundary worse.
+
 Here is the trap: the scan will report that recordings are **already
 aligned**, because `MFA_Aligned_TextGrids/` ships with the corpus. **That
 shipped alignment is known to be bad.** Lab QC found its word tiers far too

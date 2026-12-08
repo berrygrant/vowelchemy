@@ -204,6 +204,16 @@ mfa model download dictionary english_us_arpa
 `pip install montreal-forced-aligner` looks like it works and then fails at run
 time — MFA's Kaldi bindings are published on conda-forge, not PyPI.
 
+**Who is speaking?** MFA adapts to each speaker, so every person has to count
+as their own. Vowelchemy reads the speaker from a per-speaker sub-folder when
+the corpus has them. A corpus sorted by kind of file instead — all audio in one
+folder, all transcripts in another — has none, so the speaker comes from the
+file name: by default the whole name (one speaker per recording), or, under
+**Speakers are identified by** in the Corpus stage, the part before the first
+`_`/`-` or the first few characters when a speaker has several recordings
+(`--speaker-from prefix`, `--speaker-chars 3` on the command line). The scan
+lists the speakers it found and warns when everything collapses into one.
+
 Vowelchemy follows MFA through 3.4.5: it uses the `align_legacy` /
 `validate_legacy` command names where the installed version has them (3.4.3+),
 so the same dictionary-plus-acoustic-model workflow keeps working when MFA 4.0

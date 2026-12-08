@@ -24,7 +24,7 @@ export function AlignStage({ ctx }: { ctx: Ctx }) {
     })
 
   const result = job?.result as
-    | { ok?: boolean; n_textgrids?: number; analysis?: AlignmentAnalysis | null }
+    | { ok?: boolean; n_textgrids?: number; n_speakers?: number; analysis?: AlignmentAnalysis | null }
     | null
     | undefined
   const review = result?.analysis?.review ?? []
@@ -81,7 +81,9 @@ export function AlignStage({ ctx }: { ctx: Ctx }) {
           {job?.status === 'done' &&
             (result?.ok ? (
               <Notice kind="success">
-                Alignment complete — {result.n_textgrids} TextGrids. Continue to <b>stage 3</b>.
+                Alignment complete — {result.n_textgrids} TextGrids
+                {result.n_speakers != null ? ` from ${result.n_speakers} speaker(s)` : ''}. Continue to{' '}
+                <b>stage 3</b>.
                 {review.length > 0 && (
                   <>
                     {' '}

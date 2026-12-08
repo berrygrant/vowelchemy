@@ -53,6 +53,7 @@ from .constants import (
     canonical_vowel,
 )
 from .corpus import (
+    SPEAKER_RULES,
     discover_corpus,
     find_vowel_data,
     is_within_root,
@@ -261,6 +262,9 @@ class ScanRequest(BaseModel):
     transcript_dir: Optional[str] = None
     aligned_dir: Optional[str] = None
     speakers_path: Optional[str] = None
+    # How speakers are identified: auto | folder | file | prefix | chars (corpus.SPEAKER_RULES)
+    speaker_from: str = "auto"
+    speaker_chars: int = 0
 
 
 class ValidateRequest(BaseModel):
@@ -445,8 +449,10 @@ def corpus_scan(req: ScanRequest, x_vowelchemy_session: Optional[str] = Header(d
     st = validate_location(req.audio_dir)
     if not st.ok:
         raise HTTPException(status_code=400, detail=f"Audio folder problem: {st.message}")
+    rule = req.speaker_from if req.speaker_from in SPEAKER_RULES else "auto"
     inv = discover_corpus(req.audio_dir, transcript_dir=req.transcript_dir or None,
-                          aligned_dir=req.aligned_dir or None)
+                          aligned_dir=req.aligned_dir or None,
+                          speaker_from=rule, speaker_chars=max(0, int(req.speaker_chars)))
     s.audio_dir = req.audio_dir
     s.transcript_dir = req.transcript_dir or ""
     s.aligned_dir = req.aligned_dir or ""
@@ -471,6 +477,8 @@ def corpus_scan(req: ScanRequest, x_vowelchemy_session: Optional[str] = Header(d
     existing = [str(p) for p in (find_vowel_data(*dirs) if dirs else [])]
     return {
         "summary": inv.summary(),
+        "speakers": inv.speakers[:200],
+        "speaker_from": inv.speaker_from, "speaker_chars": inv.speaker_chars,
         "fully_aligned": inv.fully_aligned,
         "warnings": inv.warnings,
         "items": items,
@@ -604,6 +612,8 @@ def align(req: AlignRequest, x_vowelchemy_session: Optional[str] = Header(defaul
         raise HTTPException(status_code=400, detail="MFA not detected. " + alignment.MFA_INSTALL_HINT)
     out_dir = req.output_dir or str(Path(s.inventory.audio_dir).parent / "vowelchemy_aligned")
 
+    n_speakers = len({i.speaker for i in s.inventory.items if i.is_pairable})
+
     def target(emit):
         if req.download_models:
             alignment.download_models(req.acoustic_model, req.dictionary, on_output=emit)
@@ -616,9 +626,11 @@ def align(req: AlignRequest, x_vowelchemy_session: Optional[str] = Header(defaul
             s.output_dir = out_dir
             s.inventory = discover_corpus(s.inventory.audio_dir,
                                           transcript_dir=s.transcript_dir or None,
-                                          aligned_dir=str(res.output_dir))
+                                          aligned_dir=str(res.output_dir),
+                                          speaker_from=s.inventory.speaker_from,
+                                          speaker_chars=s.inventory.speaker_chars)
         return {"ok": res.ok, "n_textgrids": len(res.textgrids), "aligned_dir": str(res.output_dir),
-                "analysis": res.analysis}
+                "n_speakers": n_speakers, "analysis": res.analysis}
 
     return {"job_id": JOBS.start("align", target).id}
 
@@ -1200,7 +1212,9 @@ def build_recipe(s: Session) -> dict:
     return {
         "version": 3,  # 2: separation settings; 3: speaker-ranking settings (older recipes still load)
         "corpus": {"audio_dir": s.audio_dir, "transcript_dir": s.transcript_dir,
-                   "aligned_dir": s.aligned_dir, "speakers_path": s.speakers_path},
+                   "aligned_dir": s.aligned_dir, "speakers_path": s.speakers_path,
+                   "speaker_from": s.inventory.speaker_from if s.inventory else "auto",
+                   "speaker_chars": s.inventory.speaker_chars if s.inventory else 0},
         "normalization": {"method": s.norm_method, "params": s.norm_params},
         "outliers": {"remove": s.remove_outliers, "sd": s.outlier_sd},
         "selected_vowels": s.selected_vowels,

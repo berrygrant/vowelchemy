@@ -118,6 +118,9 @@ class CorpusInventory:
     audio_dir: Optional[Path] = None
     transcript_dir: Optional[Path] = None
     warnings: list[str] = field(default_factory=list)
+    # The speaker rule this inventory was scanned with (reused when re-scanning).
+    speaker_from: str = "auto"
+    speaker_chars: int = 0
 
     # -- convenience views ------------------------------------------------- #
     @property
@@ -211,21 +214,53 @@ def _iter_files(root: Path, extensions: set[str]) -> Iterable[Path]:
                 yield Path(dirpath) / name
 
 
-def _infer_speaker(file_path: Path, root: Path) -> str:
-    """Infer a speaker id from directory layout.
+# How a recording's speaker is worked out (``discover_corpus(speaker_from=…)``).
+SPEAKER_RULES = ("auto", "folder", "file", "prefix", "chars")
+_PREFIX_SEPARATORS = re.compile(r"[_\-.\s]")
 
-    MFA/new-fave corpora are commonly organised as ``root/<speaker>/file.wav``.
-    If the file sits directly in ``root`` we fall back to ``"unknown"`` — the
-    real speaker id can still be supplied later via a demographics table.
-    """
+
+def _folder_speaker(file_path: Path, root: Path) -> Optional[str]:
+    """The first sub-folder under ``root`` (``root/<speaker>/file.wav``), if there is one."""
     try:
-        rel = file_path.relative_to(root)
+        parts = file_path.relative_to(root).parts
     except ValueError:
-        return file_path.parent.name or "unknown"
-    parts = rel.parts
-    if len(parts) >= 2:
-        return parts[0]
-    return "unknown"
+        return file_path.parent.name or None
+    return parts[0] if len(parts) >= 2 else None
+
+
+def speaker_from_name(stem: str, rule: str, chars: int = 0) -> str:
+    """Speaker id from a file name: all of it, its leading part, or its first characters.
+
+    ``"file"``: the whole name (one speaker per recording). ``"prefix"``: the
+    part before the first ``_``, ``-``, ``.`` or space (``S01_interview`` →
+    ``S01``). ``"chars"``: the first ``chars`` characters.
+    """
+    if rule == "prefix":
+        return _PREFIX_SEPARATORS.split(stem, maxsplit=1)[0] or stem
+    if rule == "chars":
+        return stem[:chars] if chars > 0 else stem
+    return stem
+
+
+def _infer_speaker(file_path: Path, root: Path, stem: Optional[str] = None,
+                   rule: str = "auto", chars: int = 0) -> str:
+    """Work out a recording's speaker id.
+
+    ``"auto"`` (the default) uses the per-speaker sub-folder when the corpus has
+    one (``root/<speaker>/file.wav``) and otherwise the file name — a corpus
+    sorted by *kind of file* (all audio in one folder, all transcripts in
+    another) has no speaker folders, and treating it as one speaker would make
+    MFA adapt its acoustic model to everyone at once.  ``"folder"`` insists on
+    the sub-folder (``"unknown"`` without one); the other rules read the file
+    name — see :func:`speaker_from_name`.
+    """
+    stem = stem if stem is not None else file_path.stem
+    if rule in ("auto", "folder"):
+        folder = _folder_speaker(file_path, root)
+        if folder:
+            return folder
+        return "unknown" if rule == "folder" else speaker_from_name(stem, "file")
+    return speaker_from_name(stem, rule, chars) or "unknown"
 
 
 def _index_by_stem(
@@ -249,6 +284,8 @@ def discover_corpus(
     audio_dir: str | os.PathLike,
     transcript_dir: Optional[str | os.PathLike] = None,
     aligned_dir: Optional[str | os.PathLike] = None,
+    speaker_from: str = "auto",
+    speaker_chars: int = 0,
 ) -> CorpusInventory:
     """Scan for audio + transcripts and pair them by basename.
 
@@ -263,7 +300,15 @@ def discover_corpus(
         Optional separate directory holding force-aligned TextGrids (e.g. an
         MFA output folder).  TextGrids found here take priority when detecting
         alignment.
+    speaker_from:
+        How each recording's speaker is identified — one of
+        :data:`SPEAKER_RULES`.  ``"auto"`` uses per-speaker sub-folders when
+        present and the file name otherwise; ``"prefix"`` / ``"chars"`` read
+        the speaker out of the file name (``speaker_chars`` characters for the
+        latter) when one speaker has several recordings.
     """
+    if speaker_from not in SPEAKER_RULES:
+        raise ValueError(f"speaker_from must be one of {SPEAKER_RULES}, got {speaker_from!r}")
     audio_root = Path(audio_dir).expanduser()
     transcript_root = Path(transcript_dir).expanduser() if transcript_dir else audio_root
     warnings: list[str] = []
@@ -289,7 +334,8 @@ def discover_corpus(
         transcript = transcripts.get(stem)
         textgrid = textgrids.get(stem)
         anchor = audio or transcript or textgrid
-        speaker = _infer_speaker(anchor, audio_root if audio else transcript_root)
+        speaker = _infer_speaker(anchor, audio_root if audio else transcript_root, stem,
+                                 rule=speaker_from, chars=int(speaker_chars or 0))
         aligned = bool(textgrid and is_aligned_textgrid(textgrid))
         items.append(
             CorpusItem(
@@ -302,11 +348,21 @@ def discover_corpus(
             )
         )
 
+    recordings = [i for i in items if i.audio]
+    names = {i.speaker for i in recordings}
+    if len(recordings) > 1 and len(names) == 1:
+        warnings.append(
+            f"All {len(recordings)} recordings are being treated as one speaker "
+            f"({next(iter(names))!r}). If they are different people, change how speakers are "
+            "identified (e.g. from the file name) before aligning: the aligner adapts to each "
+            "speaker, and pooling everyone makes its boundaries less accurate.")
     return CorpusInventory(
         items=items,
         audio_dir=audio_root,
         transcript_dir=transcript_root,
         warnings=warnings,
+        speaker_from=speaker_from,
+        speaker_chars=int(speaker_chars or 0),
     )
 
 

@@ -1,3 +1,4 @@
+import pytest
 
 from vowelchemy.corpus import (
     discover_corpus,
@@ -98,3 +99,59 @@ def test_discover_separate_folders_and_speakers(tmp_path):
     inv = discover_corpus(audio, transcript_dir=texts)
     assert len(inv.paired) == 1
     assert inv.paired[0].speaker == "spk1"
+
+
+# --------------------------------------------------------------------------- #
+# Speakers in a corpus sorted by kind of file (all audio here, all transcripts there)
+# --------------------------------------------------------------------------- #
+def _flat_corpus(tmp_path, stems):
+    audio, text = tmp_path / "audio", tmp_path / "transcripts"
+    audio.mkdir()
+    text.mkdir()
+    for stem in stems:
+        (audio / f"{stem}.wav").write_bytes(b"RIFF")
+        (text / f"{stem}.txt").write_text("hello there")
+    return audio, text
+
+
+def test_flat_folders_give_one_speaker_per_recording_not_one_for_all(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    stems = [f"P{i:02d}" for i in range(1, 36)]
+    audio, text = _flat_corpus(tmp_path, stems)
+    inv = discover_corpus(audio, transcript_dir=text)
+    assert inv.summary()["paired"] == 35
+    assert inv.speakers == stems  # 35 speakers, not one "unknown"
+    assert not any("one speaker" in w for w in inv.warnings)
+    assert inv.speaker_from == "auto"
+
+
+def test_speaker_rules_read_the_file_name(tmp_path):
+    from vowelchemy.corpus import discover_corpus, speaker_from_name
+
+    stems = ["S01_interview", "S01_wordlist", "S02_interview", "S03-reading"]
+    audio, text = _flat_corpus(tmp_path, stems)
+    assert discover_corpus(audio, transcript_dir=text).speakers == sorted(stems)
+    assert discover_corpus(audio, transcript_dir=text, speaker_from="prefix").speakers == ["S01", "S02", "S03"]
+    by_chars = discover_corpus(audio, transcript_dir=text, speaker_from="chars", speaker_chars=2)
+    assert by_chars.speakers == ["S0"] and by_chars.speaker_chars == 2
+    assert any("one speaker" in w for w in by_chars.warnings)
+    # insisting on folders in a flat corpus is the old behaviour, now with a warning
+    old = discover_corpus(audio, transcript_dir=text, speaker_from="folder")
+    assert old.speakers == ["unknown"] and any("one speaker" in w for w in old.warnings)
+    with pytest.raises(ValueError):
+        discover_corpus(audio, speaker_from="nope")
+    assert speaker_from_name("S01 interview", "prefix") == "S01"
+    assert speaker_from_name("_odd", "prefix") == "_odd"  # never an empty speaker
+    assert speaker_from_name("abc", "chars", 0) == "abc"
+
+
+def test_speaker_folders_still_win_under_auto(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    for spk, stem in (("anna", "rec1"), ("anna", "rec2"), ("ben", "rec3")):
+        (tmp_path / spk).mkdir(exist_ok=True)
+        (tmp_path / spk / f"{stem}.wav").write_bytes(b"RIFF")
+        (tmp_path / spk / f"{stem}.lab").write_text("hi")
+    assert discover_corpus(tmp_path).speakers == ["anna", "ben"]
+    assert discover_corpus(tmp_path, speaker_from="file").speakers == ["rec1", "rec2", "rec3"]

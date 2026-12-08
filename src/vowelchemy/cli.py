@@ -169,7 +169,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
         print(f"Audio directory problem: {status.message}", file=sys.stderr)
         return 1
     inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts,
-                          aligned_dir=args.aligned)
+                          aligned_dir=args.aligned, **_speaker_opts(args))
     summary = inv.summary()
     print(f"Corpus at {inv.audio_dir}")
     for k, v in summary.items():
@@ -308,7 +308,8 @@ def _cmd_align(args: argparse.Namespace) -> int:
     if not alignment.mfa_status().available:
         print("MFA not found.\n" + alignment.MFA_INSTALL_HINT, file=sys.stderr)
         return 1
-    inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts, aligned_dir=args.aligned)
+    inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts, aligned_dir=args.aligned,
+                          **_speaker_opts(args))
     out = args.output or str(Path(args.audio_dir).parent / "vowelchemy_aligned")
     if args.download_models:
         alignment.download_models(args.acoustic, args.dictionary, on_output=print)
@@ -318,6 +319,24 @@ def _cmd_align(args: argparse.Namespace) -> int:
     )
     print(f"{'OK' if res.ok else 'FAILED'}: {len(res.textgrids)} TextGrids in {res.output_dir}")
     return 0 if res.ok else 1
+
+
+def _speaker_opts(args: argparse.Namespace) -> dict:
+    """--speaker-from / --speaker-chars as discover_corpus() keywords."""
+    chars = int(getattr(args, "speaker_chars", 0) or 0)
+    rule = getattr(args, "speaker_from", "auto")
+    return {"speaker_from": "chars" if chars > 0 and rule == "auto" else rule, "speaker_chars": chars}
+
+
+def _add_speaker_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--speaker-from", default="auto", dest="speaker_from",
+        choices=["auto", "folder", "file", "prefix", "chars"],
+        help="how speakers are identified: auto (per-speaker sub-folder if there is one, else "
+             "the file name), folder, file (one speaker per recording), prefix (file name "
+             "before the first _ - . or space), chars (first --speaker-chars characters)")
+    parser.add_argument("--speaker-chars", default=0, type=int, dest="speaker_chars",
+                        help="number of leading file-name characters that name the speaker")
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -330,7 +349,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if not alignment.mfa_status().available:
         print("MFA not found.\n" + alignment.MFA_INSTALL_HINT, file=sys.stderr)
         return 1
-    inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts)
+    inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts, **_speaker_opts(args))
     staging = tempfile.mkdtemp(prefix="vowelchemy_validate_")
     staged = alignment.stage_corpus(inv, staging)
     print(f"Staged {staged.n_staged} recording(s); running mfa validate…")
@@ -392,6 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     disc.add_argument("audio_dir")
     disc.add_argument("--transcripts", default=None, help="transcript folder (if separate)")
     disc.add_argument("--aligned", default=None, help="folder with aligned TextGrids")
+    _add_speaker_args(disc)
     disc.set_defaults(func=_cmd_discover)
 
     al = sub.add_parser("align", help="force-align a corpus with MFA")
@@ -403,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     al.add_argument("--dictionary", default=DEFAULT_DICTIONARY)
     al.add_argument("-j", "--jobs", type=int, default=3)
     al.add_argument("--download-models", action="store_true", dest="download_models")
+    _add_speaker_args(al)
     al.set_defaults(func=_cmd_align)
 
     v = sub.add_parser("validate", help="run `mfa validate` on a corpus before aligning")
@@ -411,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--acoustic", default=DEFAULT_ACOUSTIC_MODEL)
     v.add_argument("--dictionary", default=DEFAULT_DICTIONARY)
     v.add_argument("-j", "--jobs", type=int, default=3)
+    _add_speaker_args(v)
     v.set_defaults(func=_cmd_validate)
 
     ex = sub.add_parser("extract", help="extract vowels with new-fave")

@@ -12,6 +12,8 @@ export function CorpusStage({ ctx }: { ctx: Ctx }) {
   const [transcriptDir, setTranscriptDir] = useState('')
   const [alignedDir, setAlignedDir] = useState('')
   const [speakersPath, setSpeakersPath] = useState('')
+  const [speakerFrom, setSpeakerFrom] = useState('auto')
+  const [speakerChars, setSpeakerChars] = useState(3)
   const [scan, setScan] = useState<ScanResult | null>(null)
   const [detect, setDetect] = useState<LayoutSuggestion | null>(null)
   const { busy, error, run } = useBusy()
@@ -33,6 +35,8 @@ export function CorpusStage({ ctx }: { ctx: Ctx }) {
         transcript_dir: transcriptDir || null,
         aligned_dir: alignedDir || null,
         speakers_path: speakersPath || null,
+        speaker_from: speakerFrom,
+        speaker_chars: speakerFrom === 'chars' ? speakerChars : 0,
       })) as ScanResult
       setScan(res)
       await ctx.refresh()
@@ -101,6 +105,29 @@ export function CorpusStage({ ctx }: { ctx: Ctx }) {
           <Field label="Speaker demographics CSV" hint="optional">
             <PathInput value={speakersPath} onChange={setSpeakersPath} mode="file" exts="csv,tsv" nativeDialog={native} />
           </Field>
+          <Field
+            label="Speakers are identified by"
+            hint="the aligner adapts to each speaker, so every person should count as their own"
+          >
+            <select value={speakerFrom} onChange={(e) => setSpeakerFrom(e.target.value)}>
+              <option value="auto">Automatic (speaker folder if there is one, else the file name)</option>
+              <option value="folder">Sub-folder name (one folder per speaker)</option>
+              <option value="file">File name (one speaker per recording)</option>
+              <option value="prefix">File name before the first _ - . or space</option>
+              <option value="chars">First characters of the file name</option>
+            </select>
+          </Field>
+          {speakerFrom === 'chars' && (
+            <Field label="Number of characters" hint="e.g. 3 turns S01_interview.wav into speaker S01">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                value={speakerChars}
+                onChange={(e) => setSpeakerChars(Math.max(1, Number(e.target.value) || 1))}
+              />
+            </Field>
+          )}
         </div>
         <Button primary onClick={doScan} busy={busy} disabled={!audioDir}>
           🔍 Scan corpus
@@ -116,6 +143,19 @@ export function CorpusStage({ ctx }: { ctx: Ctx }) {
             <Metric label="Aligned" value={s.aligned} />
             <Metric label="Speakers" value={s.speakers} />
           </div>
+          {scan!.speakers && scan!.speakers.length > 0 && (
+            <p className="muted small">
+              Speakers: {scan!.speakers.slice(0, 12).join(', ')}
+              {scan!.speakers.length > 12 ? `, … (${s.speakers} in all)` : ''}. If this is not one entry
+              per person, change <b>Speakers are identified by</b> above and scan again.
+            </p>
+          )}
+          {s.speakers === 1 && s.recordings > 1 && (
+            <Notice kind="warn">
+              All {s.recordings} recordings count as <b>one speaker</b>. If they are different people,
+              choose a file-name rule above and scan again before aligning.
+            </Notice>
+          )}
           {s.needs_alignment > 0 ? (
             <Notice kind="info">
               {s.needs_alignment} recording(s) still need force-alignment → go to <b>stage 2</b>.

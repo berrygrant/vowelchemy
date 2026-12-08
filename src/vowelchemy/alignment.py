@@ -74,6 +74,7 @@ MFA_LEGACY_ALIAS_VERSION = (3, 4, 3)
 # The release this module was last checked against (conda-forge / PyPI).
 MFA_CURRENT_VERSION = "3.4.5"
 ALIGNMENT_ANALYSIS_FILE = "alignment_analysis.csv"
+STAGING_DIR_NAME = "_mfa_corpus"
 
 
 def parse_mfa_version(text: Optional[str]) -> Optional[tuple[int, ...]]:
@@ -350,7 +351,7 @@ def align_corpus(
         args += list(extra_args)
 
     result = run_streaming(args, on_output=on_output, timeout=timeout)
-    textgrids = sorted(output_dir.rglob("*.TextGrid"))
+    textgrids = sorted(p for p in output_dir.rglob("*.TextGrid") if STAGING_DIR_NAME not in p.parts)
     analysis = summarize_alignment_analysis(read_alignment_analysis(output_dir))
     if on_output:
         for line in describe_alignment_analysis(analysis):
@@ -375,14 +376,62 @@ def align_inventory(
     discovered (possibly across separate folders) and need staging before MFA.
     """
     output_dir = Path(output_dir).expanduser()
-    staging = staging_dir or (output_dir / "_mfa_corpus")
+    if staging_dir is None:
+        # Our own scratch folder: rebuild it, so recordings staged under a
+        # different speaker by an earlier run are not aligned a second time.
+        staging = output_dir / STAGING_DIR_NAME
+        if staging.is_dir():
+            shutil.rmtree(staging)  # removes the links / copies, never the originals
+    else:
+        staging = Path(staging_dir)
     staged = stage_corpus(inventory, staging, link=link)
+    staged_items = [i for i in inventory.items if i.audio and (i.transcript or i.textgrid)]
+    speakers = sorted({i.speaker for i in staged_items})
     if on_output:
         how = "symlinked" if staged.linked else "copied"
         on_output(f"Staged ({how}) {staged.n_staged} recording(s) into {staged.corpus_dir}")
+        on_output(f"Speakers: {len(speakers)} "
+                  f"({', '.join(speakers[:6])}{', …' if len(speakers) > 6 else ''})")
+        if len(speakers) == 1 and staged.n_staged > 1:
+            on_output("WARNING: every recording is being aligned as ONE speaker. If these are "
+                      "different people, stop and change how speakers are identified in the "
+                      "Corpus stage (or --speaker-from) — MFA adapts to each speaker.")
         if staged.skipped:
             on_output(f"Skipped {len(staged.skipped)} unpaired recording(s).")
-    return align_corpus(
+    res = align_corpus(
         staged.corpus_dir, output_dir, dictionary=dictionary,
         acoustic_model=acoustic_model, on_output=on_output, **align_kwargs,
     )
+    removed = _remove_superseded_textgrids(output_dir, staged_items)
+    if removed:
+        res.textgrids = sorted(p for p in output_dir.rglob("*.TextGrid")
+                               if STAGING_DIR_NAME not in p.parts)
+        if on_output:
+            on_output(f"Removed {removed} TextGrid(s) left by an earlier alignment of the same "
+                      "recordings under a different speaker.")
+    return res
+
+
+def _remove_superseded_textgrids(output_dir: Path, items: list) -> int:
+    """Drop older TextGrids for recordings this run re-aligned under another speaker folder.
+
+    MFA writes ``<output>/<speaker>/<stem>.TextGrid`` and never clears the
+    output folder, so re-aligning after the speakers changed would leave two
+    TextGrids per recording and the stale one could be picked up later.  Only
+    recordings whose new TextGrid exists are touched.
+    """
+    removed = 0
+    for item in items:
+        fresh = output_dir / item.speaker / f"{item.stem}.TextGrid"
+        if not fresh.is_file():
+            continue
+        for other in list(output_dir.rglob(f"{item.stem}.TextGrid")):
+            if other == fresh or STAGING_DIR_NAME in other.parts:
+                continue
+            other.unlink()
+            removed += 1
+            try:
+                other.parent.rmdir()  # only succeeds when that speaker folder is now empty
+            except OSError:
+                pass
+    return removed

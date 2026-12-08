@@ -192,6 +192,9 @@ export interface ScanResult {
   warnings: string[]
   items: CorpusItem[]
   existing_vowel_csvs: string[]
+  speakers?: string[] // the speaker ids the scan produced (first 200)
+  speaker_from?: string
+  speaker_chars?: number
 }
 
 export interface GroupingColumns {

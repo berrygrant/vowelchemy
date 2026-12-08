@@ -433,3 +433,27 @@ def test_tools_payload_offers_the_phontrast_update(client, monkeypatch):
     assert tools["install"]["phontrast"]["possible"] is True
     status = client.get("/api/status").json()["tools"]["phontrast"]
     assert status["outdated"] and status["supports_ranking"] is False
+
+
+def test_scan_identifies_speakers_in_a_corpus_sorted_by_file_kind(client, tmp_path):
+    audio, text = tmp_path / "audio", tmp_path / "transcripts"
+    audio.mkdir()
+    text.mkdir()
+    for stem in ("S01_a", "S01_b", "S02_a"):
+        (audio / f"{stem}.wav").write_bytes(b"RIFF")
+        (text / f"{stem}.txt").write_text("hello")
+    h = H("cov-flat")
+    body = {"audio_dir": str(audio), "transcript_dir": str(text)}
+    res = client.post("/api/corpus/scan", json=body, headers=h).json()
+    assert res["summary"]["paired"] == 3 and res["summary"]["speakers"] == 3
+    assert res["speakers"] == ["S01_a", "S01_b", "S02_a"] and res["speaker_from"] == "auto"
+    res = client.post("/api/corpus/scan", json={**body, "speaker_from": "prefix"}, headers=h).json()
+    assert res["speakers"] == ["S01", "S02"]
+    assert {i["speaker"] for i in res["items"]} == {"S01", "S02"}
+    assert client.get("/api/recipe", headers=h).json()["corpus"]["speaker_from"] == "prefix"
+    res = client.post("/api/corpus/scan", json={**body, "speaker_from": "chars", "speaker_chars": 1},
+                      headers=h).json()
+    assert res["summary"]["speakers"] == 1 and any("one speaker" in w for w in res["warnings"])
+    # an unknown rule falls back to automatic
+    res = client.post("/api/corpus/scan", json={**body, "speaker_from": "nope"}, headers=h).json()
+    assert res["speaker_from"] == "auto" and res["summary"]["speakers"] == 3
