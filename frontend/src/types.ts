@@ -194,6 +194,7 @@ export interface ScanResult {
   existing_vowel_csvs: string[]
   speakers?: string[] // the speaker ids the scan produced (first 200)
   speaker_from?: string
+  pairing_problem?: string | null // why nothing can be aligned, when nothing can
   speaker_chars?: number
 }
 

@@ -310,6 +310,10 @@ def _cmd_align(args: argparse.Namespace) -> int:
         return 1
     inv = discover_corpus(args.audio_dir, transcript_dir=args.transcripts, aligned_dir=args.aligned,
                           **_speaker_opts(args))
+    problem = inv.pairing_problem()
+    if problem:
+        print("Nothing to align. " + problem, file=sys.stderr)
+        return 1
     out = args.output or str(Path(args.audio_dir).parent / "vowelchemy_aligned")
     if args.download_models:
         alignment.download_models(args.acoustic, args.dictionary, on_output=print)

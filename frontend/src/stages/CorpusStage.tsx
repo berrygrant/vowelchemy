@@ -143,6 +143,11 @@ export function CorpusStage({ ctx }: { ctx: Ctx }) {
             <Metric label="Aligned" value={s.aligned} />
             <Metric label="Speakers" value={s.speakers} />
           </div>
+          {scan!.pairing_problem && s.aligned === 0 && (
+            <Notice kind="warn">
+              <b>Nothing can be aligned yet.</b> {scan!.pairing_problem}
+            </Notice>
+          )}
           {scan!.speakers && scan!.speakers.length > 0 && (
             <p className="muted small">
               Speakers: {scan!.speakers.slice(0, 12).join(', ')}

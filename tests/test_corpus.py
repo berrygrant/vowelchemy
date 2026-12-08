@@ -155,3 +155,50 @@ def test_speaker_folders_still_win_under_auto(tmp_path):
         (tmp_path / spk / f"{stem}.lab").write_text("hi")
     assert discover_corpus(tmp_path).speakers == ["anna", "ben"]
     assert discover_corpus(tmp_path, speaker_from="file").speakers == ["rec1", "rec2", "rec3"]
+
+
+# --------------------------------------------------------------------------- #
+# Transcripts named almost, but not exactly, like their recordings
+# --------------------------------------------------------------------------- #
+def _named(tmp_path, wavs, texts, ext=".TextGrid"):
+    audio, text = tmp_path / "audio", tmp_path / "text"
+    audio.mkdir()
+    text.mkdir()
+    for name in wavs:
+        (audio / f"{name}.wav").write_bytes(b"RIFF")
+    for name in texts:
+        (text / f"{name}{ext}").write_text("x")
+    return audio, text
+
+
+def test_near_matching_names_are_paired(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    audio, text = _named(tmp_path, ["S01", "S02", "PREP-03", "S10"],
+                         ["s01", "S02_anonymized", "prep_03", "transcript_S10"])
+    inv = discover_corpus(audio, transcript_dir=text)
+    assert inv.summary()["paired"] == 4 and inv.summary()["recordings"] == 4
+    assert {i.stem for i in inv.items} == {"S01", "S02", "PREP-03", "S10"}  # recordings keep their names
+    assert any("similar, not identical" in w for w in inv.warnings)
+    assert inv.pairing_problem() is None
+
+
+def test_ambiguous_near_matches_are_left_alone(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    # S1 must not swallow S10's transcript, and two candidates for one recording pair with neither.
+    audio, text = _named(tmp_path, ["S1", "S2"], ["S10", "S2_a", "S2_b"], ext=".txt")
+    inv = discover_corpus(audio, transcript_dir=text)
+    assert inv.summary()["paired"] == 0
+    assert "none share a file name" in inv.pairing_problem()
+
+
+def test_pairing_problem_says_which_side_is_missing(tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    audio, text = _named(tmp_path, ["A", "B"], [])
+    msg = discover_corpus(audio, transcript_dir=text).pairing_problem()
+    assert "2 recording(s)" in msg and "no transcripts" in msg and "A.wav" in msg
+    assert "No .wav files" in discover_corpus(text, transcript_dir=text).pairing_problem()
+    (text / "A.lab").write_text("hi")
+    assert discover_corpus(audio, transcript_dir=text).pairing_problem() is None

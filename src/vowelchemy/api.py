@@ -478,6 +478,7 @@ def corpus_scan(req: ScanRequest, x_vowelchemy_session: Optional[str] = Header(d
     return {
         "summary": inv.summary(),
         "speakers": inv.speakers[:200],
+        "pairing_problem": inv.pairing_problem(),
         "speaker_from": inv.speaker_from, "speaker_chars": inv.speaker_chars,
         "fully_aligned": inv.fully_aligned,
         "warnings": inv.warnings,
@@ -610,6 +611,9 @@ def align(req: AlignRequest, x_vowelchemy_session: Optional[str] = Header(defaul
         raise HTTPException(status_code=400, detail="Scan a corpus first.")
     if not alignment.mfa_status().available:
         raise HTTPException(status_code=400, detail="MFA not detected. " + alignment.MFA_INSTALL_HINT)
+    problem = s.inventory.pairing_problem()
+    if problem:
+        raise HTTPException(status_code=400, detail="Nothing to align. " + problem)
     out_dir = req.output_dir or str(Path(s.inventory.audio_dir).parent / "vowelchemy_aligned")
 
     n_speakers = len({i.speaker for i in s.inventory.items if i.is_pairable})

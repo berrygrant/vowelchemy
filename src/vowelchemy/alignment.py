@@ -54,7 +54,7 @@ from typing import Callable, Optional
 import pandas as pd
 
 from .constants import DEFAULT_ACOUSTIC_MODEL, DEFAULT_DICTIONARY
-from .corpus import CorpusInventory
+from .corpus import CorpusInventory, textgrid_with_tier_name
 from .runners import CommandResult, ToolStatus, probe_version, run_streaming, which
 
 MFA_INSTALL_HINT = (
@@ -125,6 +125,7 @@ class StagingResult:
     n_staged: int
     skipped: list[str] = field(default_factory=list)
     linked: bool = True
+    retiered: int = 0  # TextGrid transcripts staged with their tier renamed to the speaker
 
 
 def stage_corpus(
@@ -141,7 +142,7 @@ def stage_corpus(
     """
     dest = Path(dest_dir).expanduser()
     dest.mkdir(parents=True, exist_ok=True)
-    n = 0
+    n = retiered = 0
     skipped: list[str] = []
 
     for item in inventory.items:
@@ -159,11 +160,22 @@ def stage_corpus(
             suffix = transcript.suffix if transcript.suffix.lower() in {".lab", ".txt"} else ".lab"
             _place(transcript, target_dir / f"{item.stem}{suffix}", link)
         elif item.textgrid is not None:
-            # Align directly from an existing (word-only) TextGrid.
-            _place(item.textgrid, target_dir / f"{item.stem}.TextGrid", link)
+            # Align directly from an existing (word-only) TextGrid. MFA reads the
+            # speaker of a TextGrid from its tier name, so a single-tier
+            # transcript is staged as a copy whose tier carries the speaker id.
+            target = target_dir / f"{item.stem}.TextGrid"
+            renamed = textgrid_with_tier_name(item.textgrid, item.speaker) if per_speaker else None
+            if renamed is not None:
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                target.write_text(renamed, encoding="utf-8")
+                retiered += 1
+            else:
+                _place(item.textgrid, target, link)
         n += 1
 
-    return StagingResult(corpus_dir=dest, n_staged=n, skipped=skipped, linked=link)
+    return StagingResult(corpus_dir=dest, n_staged=n, skipped=skipped, linked=link,
+                         retiered=retiered)
 
 
 def _place(src: Path, dst: Path, link: bool) -> None:
@@ -376,6 +388,10 @@ def align_inventory(
     discovered (possibly across separate folders) and need staging before MFA.
     """
     output_dir = Path(output_dir).expanduser()
+    problem = inventory.pairing_problem()
+    if problem:
+        # Nothing to hand MFA; say why instead of running it on an empty folder.
+        raise ValueError("Nothing to align. " + problem)
     if staging_dir is None:
         # Our own scratch folder: rebuild it, so recordings staged under a
         # different speaker by an earlier run are not aligned a second time.
@@ -392,6 +408,9 @@ def align_inventory(
         on_output(f"Staged ({how}) {staged.n_staged} recording(s) into {staged.corpus_dir}")
         on_output(f"Speakers: {len(speakers)} "
                   f"({', '.join(speakers[:6])}{', …' if len(speakers) > 6 else ''})")
+        if staged.retiered:
+            on_output(f"{staged.retiered} TextGrid transcript(s) were staged with their tier named "
+                      "for the speaker (MFA reads speakers from tier names; originals unchanged).")
         if len(speakers) == 1 and staged.n_staged > 1:
             on_output("WARNING: every recording is being aligned as ONE speaker. If these are "
                       "different people, stop and change how speakers are identified in the "

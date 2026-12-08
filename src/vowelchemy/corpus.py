@@ -52,12 +52,8 @@ def sniff_textgrid_tiers(path: Path) -> list[str]:
 
     Returns an empty list if the file cannot be read as a TextGrid.
     """
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-
-    if "TextGrid" not in text and "IntervalTier" not in text:
+    text = read_textgrid_text(path)
+    if text is None or ("TextGrid" not in text and "IntervalTier" not in text):
         return []
 
     # Long format: explicit ``name = "..."`` entries (skip the file-level
@@ -74,6 +70,37 @@ def sniff_textgrid_tiers(path: Path) -> list[str]:
         if tok in _TIER_CLASS_TOKENS and i + 1 < len(tokens):
             tiers.append(tokens[i + 1].strip())
     return tiers
+
+
+def read_textgrid_text(path: Path) -> Optional[str]:
+    """A TextGrid's text whatever Praat saved it as (UTF-8, or UTF-16 with a byte-order mark)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
+
+
+def textgrid_with_tier_name(path: Path, name: str) -> Optional[str]:
+    """The TextGrid's text with its only tier renamed to ``name``; ``None`` if it has several.
+
+    MFA takes the speaker of a TextGrid transcript from the *tier name*, not
+    from the folder, so a corpus whose transcripts all carry the same tier name
+    is aligned as one speaker.  Renaming the tier to the speaker id is what
+    makes the two agree.  TextGrids with more than one tier (interviewer and
+    interviewee, say) already name their speakers and are left alone.
+    """
+    text = read_textgrid_text(path)
+    if text is None or len(sniff_textgrid_tiers(path)) != 1:
+        return None
+    quoted = '"' + name.replace('"', '""') + '"'
+    if _TIER_NAME_RE.search(text):  # long format: name = "…"
+        return _TIER_NAME_RE.sub(lambda m: m.group(0)[:m.group(0).index('"')] + quoted, text, count=1)
+    pattern = re.compile(r'("(?:IntervalTier|TextTier)"\s*)"(?:[^"]|"")*"')  # short format
+    out, n = pattern.subn(lambda m: m.group(1) + quoted, text, count=1)
+    return out if n else None
 
 
 def is_aligned_textgrid(path: Path) -> bool:
@@ -152,6 +179,40 @@ class CorpusInventory:
     def fully_aligned(self) -> bool:
         pairable = [i for i in self.items if i.is_pairable]
         return bool(pairable) and all(i.aligned for i in pairable)
+
+    def pairing_problem(self) -> Optional[str]:
+        """Why nothing can be aligned, in words — or ``None`` when something can.
+
+        A recording is alignable when a transcript (``.lab``/``.txt``) or a
+        TextGrid with the *same file name* exists; this spells out which side
+        is missing and shows example names so a naming mismatch is visible.
+        """
+        if any(i.is_pairable for i in self.items):
+            return None
+        audio_only = [i for i in self.items if i.audio]
+        text_only = [i for i in self.items if not i.audio]
+
+        def names(items: list, attr: str) -> str:
+            shown = [getattr(i, attr).name for i in items[:3]]
+            return ", ".join(shown) + (", …" if len(items) > 3 else "")
+
+        if not self.items:
+            return (f"No .wav files were found in {self.audio_dir}. Check the audio folder "
+                    "(other audio formats need converting to WAV first).")
+        if not audio_only:
+            return (f"No .wav files were found in {self.audio_dir}, only {len(text_only)} "
+                    f"transcript(s) in {self.transcript_dir}. Check the audio folder.")
+        if not text_only:
+            return (f"Found {len(audio_only)} recording(s) in {self.audio_dir} "
+                    f"({names(audio_only, 'audio')}) but no transcripts (.TextGrid, .lab or .txt) "
+                    f"in {self.transcript_dir}. Set the transcript folder in the Corpus stage "
+                    "and scan again.")
+        text_names = ", ".join(
+            (i.transcript or i.textgrid).name for i in text_only[:3]) + (", …" if len(text_only) > 3 else "")
+        return (f"Found {len(audio_only)} recording(s) ({names(audio_only, 'audio')}) and "
+                f"{len(text_only)} transcript(s) ({text_names}), but none share a file name, so "
+                "none can be paired. A transcript must be named like its recording "
+                "(S01.wav with S01.TextGrid); rename one side, or report the naming pattern.")
 
     def summary(self) -> dict:
         return {
@@ -280,6 +341,49 @@ def _index_by_stem(
     return index
 
 
+def _name_key(stem: str) -> str:
+    """A file name reduced to what people mean by it: case and separators ignored."""
+    return re.sub(r"[^0-9a-z]+", "", stem.casefold())
+
+
+def _is_name_extension(short: str, long: str) -> bool:
+    """``long`` is ``short`` plus a tag set off by a separator (``S01`` / ``S01_anonymized``)."""
+    s, full = short.casefold(), long.casefold()
+    if len(full) <= len(s):
+        return False
+    if full.startswith(s) and not full[len(s)].isalnum():
+        return True
+    return full.endswith(s) and not full[-len(s) - 1].isalnum()
+
+
+def _match_loose_names(audios: dict, *transcript_indexes: dict) -> list[tuple[str, str]]:
+    """Re-key transcripts that have no same-named recording onto the recording they belong to.
+
+    Two passes, each accepting only unambiguous matches: names equal once case
+    and separators are ignored, then names where one is the other plus a
+    separated tag at either end.  Returns the ``(transcript name, recording
+    name)`` pairs that were matched; the indexes are updated in place.
+    """
+    matched: list[tuple[str, str]] = []
+    for index in transcript_indexes:
+        for test in (lambda a, t: _name_key(a) == _name_key(t),
+                     lambda a, t: _is_name_extension(a, t) or _is_name_extension(t, a)):
+            free_audio = [a for a in audios if a not in index]
+            orphans = [t for t in index if t not in audios]
+            if not free_audio or not orphans:
+                break
+            options = {t: [a for a in free_audio if test(a, t)] for t in orphans}
+            claims: dict[str, list[str]] = {}
+            for t, found in options.items():
+                if len(found) == 1:
+                    claims.setdefault(found[0], []).append(t)
+            for audio_stem, claimants in claims.items():
+                if len(claimants) == 1:  # one transcript per recording, or leave both alone
+                    index[audio_stem] = index.pop(claimants[0])
+                    matched.append((claimants[0], audio_stem))
+    return list(dict.fromkeys(matched))
+
+
 def discover_corpus(
     audio_dir: str | os.PathLike,
     transcript_dir: Optional[str | os.PathLike] = None,
@@ -326,6 +430,15 @@ def discover_corpus(
     if aligned_dir:
         aligned_root = Path(aligned_dir).expanduser()
         textgrids.update(_index_by_stem(aligned_root, TEXTGRID_EXTENSIONS, warnings, "TextGrid"))
+
+    # Transcripts whose names only *nearly* match a recording's ("S01.wav" next
+    # to "s01_anonymized.TextGrid") are attached to that recording.
+    renamed = _match_loose_names(audios, transcripts, textgrids)
+    if renamed:
+        shown = ", ".join(f"{old} → {new}" for old, new in renamed[:3])
+        warnings.append(
+            f"{len(renamed)} transcript(s) were matched to recordings by a similar, not identical, "
+            f"file name ({shown}{', …' if len(renamed) > 3 else ''}). Check the pairing table.")
 
     stems = sorted(set(audios) | set(transcripts) | set(textgrids))
     items: list[CorpusItem] = []

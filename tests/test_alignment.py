@@ -179,3 +179,85 @@ def test_realigning_after_fixing_speakers_leaves_no_trace_of_the_pooled_run(
     assert any("Removed 3 TextGrid(s)" in line for line in log)
     # the original recordings are untouched
     assert sorted(p.name for p in audio.iterdir()) == ["P01.wav", "P02.wav", "P03.wav"]
+
+
+def test_align_refuses_an_unpairable_corpus_with_the_reason(recorded, tmp_path):
+    from vowelchemy.corpus import discover_corpus
+
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    (audio / "A.wav").write_bytes(b"RIFF")
+    with pytest.raises(ValueError, match="Nothing to align.*no transcripts"):
+        alignment.align_inventory(discover_corpus(audio), tmp_path / "out")
+    assert recorded == []  # MFA was never started on an empty corpus
+
+
+# --------------------------------------------------------------------------- #
+# TextGrid transcripts: MFA takes the speaker from the tier name
+# --------------------------------------------------------------------------- #
+LONG_TG = '''File type = "ooTextFile"
+Object class = "TextGrid"
+
+xmin = 0
+xmax = 2
+tiers? <exists>
+size = 1
+item []:
+    item [1]:
+        class = "IntervalTier"
+        name = "Speaker"
+        xmin = 0
+        xmax = 2
+        intervals: size = 1
+        intervals [1]:
+            xmin = 0
+            xmax = 2
+            text = "she said hello café"
+'''
+SHORT_TG = '''File type = "ooTextFile"
+Object class = "TextGrid"
+
+0
+2
+<exists>
+1
+"IntervalTier"
+"Speaker"
+0
+2
+1
+0
+2
+"hello there"
+'''
+
+
+def test_single_tier_textgrid_transcripts_are_staged_under_the_speakers_name(tmp_path):
+    from vowelchemy.corpus import discover_corpus, sniff_textgrid_tiers
+
+    audio, text = tmp_path / "audio", tmp_path / "textgrids"
+    audio.mkdir()
+    text.mkdir()
+    for stem in ("P01", "P02", "P03"):
+        (audio / f"{stem}.wav").write_bytes(b"RIFF")
+    (text / "P01.TextGrid").write_text(LONG_TG, encoding="utf-8")
+    (text / "P02.TextGrid").write_text(SHORT_TG, encoding="utf-16")  # as Praat saves non-ASCII
+    two_tiers = LONG_TG.replace("size = 1\nitem", "size = 2\nitem") + LONG_TG.split("item []:\n")[1].replace(
+        "item [1]", "item [2]").replace('"Speaker"', '"Interviewer"')
+    (text / "P03.TextGrid").write_text(two_tiers, encoding="utf-8")
+
+    inv = discover_corpus(audio, transcript_dir=text)
+    assert inv.summary()["paired"] == 3 and inv.speakers == ["P01", "P02", "P03"]
+    staged = alignment.stage_corpus(inv, tmp_path / "stage")
+    assert staged.n_staged == 3 and staged.retiered == 2
+
+    one, two, three = (staged.corpus_dir / s / f"{s}.TextGrid" for s in ("P01", "P02", "P03"))
+    # every transcript had the tier "Speaker": MFA would have aligned them as one person
+    assert sniff_textgrid_tiers(one) == ["P01"] and sniff_textgrid_tiers(two) == ["P02"]
+    assert not one.is_symlink() and 'text = "she said hello café"' in one.read_text(encoding="utf-8")
+    assert '"hello there"' in two.read_text(encoding="utf-8")
+    # a TextGrid that already separates its speakers by tier is passed through untouched
+    assert three.is_symlink() and sniff_textgrid_tiers(three) == ["Speaker", "Interviewer"]
+    # the originals are unchanged
+    assert sniff_textgrid_tiers(text / "P01.TextGrid") == ["Speaker"]
+    assert sniff_textgrid_tiers(text / "P02.TextGrid") == ["Speaker"]
